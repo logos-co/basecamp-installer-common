@@ -760,8 +760,23 @@ void Installer::end(const JobPtr& job, Outcome outcome, const QString& error)
     }
     job->copies.reset();
     if (m_current == job) m_current.reset();
-    for (const QString& name : std::exchange(job->shownRemoving, {}))
+    // What it removed says Uninstalling for as long as a finished install
+    // says Installed (succeed()): until the installed packages were read
+    // again, its row showed it installed, Uninstall and all. What failed, or
+    // wasn't removed, shows what it is at once.
+    const bool removed = job->kind == Job::Kind::Uninstall && outcome == Outcome::Done;
+    for (const QString& name : std::exchange(job->shownRemoving, {})) {
+        if (removed && job->names.contains(name) && !job->uninstallErrors.contains(name)
+            && m_progress->settleRemoval(name, job->id)) {
+            QPointer<Installer> self(this);
+            const quint64 owner = job->id;
+            QTimer::singleShot(m_clearDelayMs, this, [self, name, owner] {
+                if (self) self->m_progress->clearSettled(name, owner);
+            });
+            continue;
+        }
         m_progress->clearRemoval(name, job->id);
+    }
     if (job->kind == Job::Kind::Uninstall && outcome == Outcome::Done) {
         for (const QString& name : job->names) {
             const auto failed = job->uninstallErrors.constFind(name);

@@ -64,8 +64,8 @@ public:
     // The catalog, for each download's size, so a tile's total is right from
     // the start.
     void setPackages(PackageModel* packages);
-    // How long a finished install's rows stay Installed before they show what
-    // is on disk.
+    // How long a finished install's rows stay Installed, and an uninstall's
+    // Uninstalling, before they show what is on disk.
     void setClearDelay(int ms) { m_clearDelayMs = ms; }
     // How often, and how long apart, the installed packages are read again
     // when an install can't be confirmed yet: the read failed, or the call
