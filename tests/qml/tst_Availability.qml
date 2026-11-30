@@ -58,4 +58,65 @@ TestCase {
         verify(notice.title.length > 0)
         verify(notice.message.indexOf(Availability.portableBuildsUrl) >= 0, notice.message)
     }
+
+    // What keeps a package from being planned, in words (basecamp#595).
+    function need(name, version, range, anyRelease, chosen) {
+        return { name: name, displayName: name, version: version, range: range,
+                 anyRelease: anyRelease, chosen: chosen }
+    }
+
+    function test_a_range_no_release_meets_names_who_asks_it() {
+        compare(Availability.conflictText({
+            displayName: "Delivery Module", conflictCause: "missing", newestVersion: "0.3.3",
+            newestIn: "Logos",
+            needs: [need("Chat", "0.4.0", ">=0.4.0", false, false),
+                    need("Chat Module", "0.4.0", ">=0.4.0", false, false)]
+        }), "Chat 0.4.0 and Chat Module 0.4.0 need Delivery Module 0.4.0 or newer. "
+            + "The newest in Logos is 0.3.3.")
+        // Only the repository searched is spoken for.
+        compare(Availability.conflictText({
+            displayName: "Delivery Module", conflictCause: "missing", newestIn: "Logos",
+            needs: [need("Chat", "0.4.0", ">=0.4.0", false, false)]
+        }), "Chat 0.4.0 needs Delivery Module 0.4.0 or newer. Logos has no release of it.")
+    }
+
+    function test_ranges_no_release_meets_together() {
+        compare(Availability.conflictText({
+            displayName: "Delivery Module", conflictCause: "incompatible",
+            needs: [need("Chat", "0.4.0", "<1.0.0", true, false), need("Wallet", "2.0.0", ">=1.0.0", true, true)]
+        }), "Chat 0.4.0 needs Delivery Module older than 1.0.0, but Wallet 2.0.0 needs 1.0.0 or newer. "
+            + "No release fits both.")
+        compare(Availability.conflictText({
+            displayName: "Delivery Module", conflictCause: "incompatible",
+            needs: [need("Chat", "0.4.0", "<1.0.0", true, false), need("Notes", "1.0", "<1.0.0", true, false),
+                    need("Wallet", "2.0.0", ">=1.0.0", true, true)]
+        }), "Chat 0.4.0 and Notes 1.0 need Delivery Module older than 1.0.0, but Wallet 2.0.0 needs "
+            + "1.0.0 or newer. No release fits both.")
+    }
+
+    function test_a_pick_outside_a_range_says_whose() {
+        compare(Availability.conflictText({
+            displayName: "Delivery Module", conflictCause: "picked", version: "0.3.0",
+            needs: [need("Chat", "0.4.0", ">=0.4.0", true, false), need("Wallet", "2.0.0", "", true, true)]
+        }), "You picked Delivery Module 0.3.0, but Chat 0.4.0 needs 0.4.0 or newer.")
+    }
+
+    function test_a_package_no_repository_has() {
+        compare(Availability.conflictText({
+            name: "ghost", conflictCause: "absent", needs: [need("App", "1.0", ">=1.0.0", false, false)]
+        }), "App 1.0 needs ghost, which none of your repositories has.")
+        compare(Availability.conflictText({ name: "fine" }), "")
+    }
+
+    function test_ranges_in_words() {
+        compare(Availability.rangeWords(">=0.4.0"), "0.4.0 or newer")
+        compare(Availability.rangeWords(">0.4.0"), "newer than 0.4.0")
+        compare(Availability.rangeWords("<=1.0.0"), "1.0.0 or older")
+        compare(Availability.rangeWords("<1.0.0"), "older than 1.0.0")
+        compare(Availability.rangeWords("=1.2.0"), "1.2.0")
+        compare(Availability.rangeWords("1.2.0"), "1.2.0")
+        compare(Availability.rangeWords("^1.2.0"), "a version matching “^1.2.0”")
+        compare(Availability.rangeWords(">=1.0.0 <2.0.0"), "a version matching “>=1.0.0 <2.0.0”")
+        compare(Availability.rangeWords(""), "any version")
+    }
 }

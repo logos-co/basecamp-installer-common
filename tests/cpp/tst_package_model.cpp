@@ -8,6 +8,10 @@
 #include <logos/installer/InstallProgress.h>
 #include <logos/installer/PackageModel.h>
 
+#include <QElapsedTimer>
+
+#include <algorithm>
+
 using namespace logos::installer;
 using namespace fixtures;
 
@@ -117,6 +121,84 @@ TEST(an_outdated_dependency_makes_its_app_upgradeable) {
     radicle(model, "0.2.2", "H_mod_022");
     CHECK_EQ(statusOf(model, "radicle_module", "repo1"), InstallStatus::UpgradeAvailable);
     CHECK_EQ(statusOf(model, "radicle", "repo1"), InstallStatus::UpgradeAvailable);
+    CHECK_EQ(actionOf(model, "radicle"), RowAction::Upgrade);
+}
+
+// Its upgrade fetches only the dependency: the app is current, so its own
+// package is in no plan. Its tile still follows the install it started, as
+// its details do. It said "Upgrade" while the dependency was on its way.
+TEST(an_app_whose_install_brings_only_a_dependency_shows_it_on_its_way) {
+    Apps model;
+    InstallProgress progress;
+    model.setProgress(&progress);
+    radicle(model, "0.2.2", "H_mod_022");
+    model.setCatalog({catalogRow("repo1", "radicle", "0.2.3", "H_radicle_023", {dep("radicle_module")}),
+                      catalogRow("repo1", "radicle_module", "0.2.3", "H_mod_023"),
+                      catalogRow("repo2", "radicle", "0.2.3", "H_radicle_023", {dep("radicle_module")})});
+    Recorder recorded(model);
+    progress.beginPlan("radicle", {{"radicle_module", "0.2.3", "H_mod_023", 4000, "repo1"}}, "repo1");
+    progress.setDownloadProgress("radicle_module", 0, 4000, "logos");
+    CHECK(!progress.has("radicle"));
+    CHECK_EQ(InstallStage(roleOf(model, "radicle", "planInstallStage", "repo1").toInt()),
+             InstallStage::Downloading);
+    CHECK_EQ(roleOf(model, "radicle", "planDownloadTransport", "repo1").toString(), QStringLiteral("logos"));
+    CHECK_EQ(roleOf(model, "radicle", "planDownloadTotal", "repo1").toULongLong(), quint64(4000));
+    CHECK_EQ(statusOf(model, "radicle", "repo1"), InstallStatus::Installing);
+    CHECK_EQ(InstallStage(roleOf(model, "radicle", "planInstallStage", "repo2").toInt()),
+             InstallStage::None);
+    // Its status was announced, not only its plan's stage.
+    const int status = roleId(model, "installStatus");
+    CHECK(std::any_of(recorded.changedRoles.cbegin(), recorded.changedRoles.cend(),
+                      [status](const QList<int>& roles) { return roles.contains(status); }));
+    progress.clearByTopLevel("radicle");
+    CHECK_EQ(InstallStage(roleOf(model, "radicle", "planInstallStage", "repo1").toInt()),
+             InstallStage::None);
+    CHECK_EQ(statusOf(model, "radicle", "repo1"), InstallStatus::UpgradeAvailable);
+}
+
+// An older release of the app itself, picked in its details: its action is
+// that version's, as a package's is. It stayed NoOp, so App Manager hid the
+// Downgrade its details described.
+TEST(an_apps_picked_version_is_its_action) {
+    Apps model;
+    model.setCatalog({withOlderVersion(catalogRow("repo1", "radicle", "0.2.3", "H_radicle_023",
+                                                  {dep("radicle_module")}), "0.2.2", "H_radicle_022"),
+                      catalogRow("repo1", "radicle_module", "0.2.3", "H_mod_023")});
+    model.setInstalled({installed("radicle", "0.2.3", "H_radicle_023"),
+                        installed("radicle_module", "0.2.3", "H_mod_023")});
+    CHECK_EQ(actionOf(model, "radicle"), RowAction::NoOp);
+    model.selectVersion(model.rowOf("radicle", "repo1"), 1);
+    CHECK_EQ(actionOf(model, "radicle"), RowAction::Downgrade);
+    CHECK_EQ(statusOf(model, "radicle", "repo1"), InstallStatus::Installed);
+    model.selectVersion(model.rowOf("radicle", "repo1"), 0);
+    CHECK_EQ(actionOf(model, "radicle"), RowAction::NoOp);
+}
+
+// Once that older release is on disk, still picked: nothing to change. It
+// offered the newest's Upgrade, which would have installed the pick again.
+TEST(an_apps_picked_version_that_is_on_disk_changes_nothing) {
+    Apps model;
+    model.setCatalog({withOlderVersion(catalogRow("repo1", "radicle", "0.2.3", "H_radicle_023",
+                                                  {dep("radicle_module")}), "0.2.2", "H_radicle_022"),
+                      catalogRow("repo1", "radicle_module", "0.2.3", "H_mod_023")});
+    model.setInstalled({installed("radicle", "0.2.2", "H_radicle_022"),
+                        installed("radicle_module", "0.2.3", "H_mod_023")});
+    CHECK_EQ(actionOf(model, "radicle"), RowAction::Upgrade);
+    model.selectVersion(model.rowOf("radicle", "repo1"), 1);
+    CHECK_EQ(actionOf(model, "radicle"), RowAction::NoOp);
+    CHECK_EQ(statusOf(model, "radicle", "repo1"), InstallStatus::UpgradeAvailable);
+}
+
+// The installed release picked, its dependencies outdated: what they need
+// still shows.
+TEST(an_apps_picked_version_on_disk_keeps_what_its_dependencies_need) {
+    Apps model;
+    model.setCatalog({withOlderVersion(catalogRow("repo1", "radicle", "0.2.4", "H_radicle_024",
+                                                  {dep("radicle_module")}), "0.2.3", "H_radicle_023"),
+                      catalogRow("repo1", "radicle_module", "0.2.3", "H_mod_023")});
+    model.setInstalled({installed("radicle", "0.2.3", "H_radicle_023"),
+                        installed("radicle_module", "0.2.2", "H_mod_022")});
+    model.selectVersion(model.rowOf("radicle", "repo1"), 1);
     CHECK_EQ(actionOf(model, "radicle"), RowAction::Upgrade);
 }
 
@@ -783,6 +865,201 @@ TEST(a_version_picked_outside_a_range_comes_and_says_it_conflicts) {
     CHECK(c.value("conflict").toBool());
     // A version no catalog has: as if nothing was picked.
     CHECK(!entryIn(model.packagesBroughtBy(app, {}, {{"c", "9.9.9"}}), "c").contains("picked"));
+}
+
+// ── Why a package can't be planned (basecamp#595) ────────────────────────
+
+// Who asks which range, and whether any release, and the one planned, fits it.
+QVariantMap needOf(const QVariantMap& entry, const QString& asker)
+{
+    for (const QVariant& v : entry.value("needs").toList())
+        if (v.toMap().value("name").toString() == asker) return v.toMap();
+    return {};
+}
+
+// Chat 0.4.0 and its module need a Delivery Module no repository has yet:
+// the details said only that something couldn't be resolved.
+TEST(a_range_no_release_meets_says_who_asks_it) {
+    PackageModel model;
+    model.setCatalog({withDisplayName(catalogRow("repo1", "chat_ui", "0.4.0", "C",
+                                                 {dep("chat_module", ">=0.4.0"), dep("delivery_module", ">=0.4.0")}),
+                                      "Chat"),
+                      withDisplayName(catalogRow("repo1", "chat_module", "0.4.0", "M",
+                                                 {dep("delivery_module", ">=0.4.0")}, {}, "core"), "Chat Module"),
+                      withOlderVersion(catalogRow("repo1", "delivery_module", "0.3.3", "D33", {}, {}, "core"),
+                                       "0.3.2", "D32")});
+    const QVariantMap delivery = entryIn(model.packagesBroughtBy(model.rowOf("chat_ui")), "delivery_module");
+    CHECK(delivery.value("conflict").toBool());
+    CHECK_EQ(delivery.value("conflictCause").toString(), QStringLiteral("missing"));
+    CHECK_EQ(delivery.value("newestVersion").toString(), QStringLiteral("0.3.3"));
+    // The repository those releases are from, by its name.
+    CHECK_EQ(delivery.value("newestIn").toString(), QStringLiteral("repo1"));
+    const QVariantMap byChat = needOf(delivery, "chat_ui");
+    CHECK_EQ(byChat.value("displayName").toString(), QStringLiteral("Chat"));
+    CHECK_EQ(byChat.value("version").toString(), QStringLiteral("0.4.0"));
+    CHECK_EQ(byChat.value("range").toString(), QStringLiteral(">=0.4.0"));
+    CHECK(!byChat.value("anyRelease").toBool());
+    CHECK_EQ(needOf(delivery, "chat_module").value("displayName").toString(), QStringLiteral("Chat Module"));
+    // What has no conflict says nothing.
+    CHECK(!entryIn(model.packagesBroughtBy(model.rowOf("chat_ui")), "chat_module").contains("conflictCause"));
+}
+
+// Each range has a release, but none has both.
+TEST(ranges_no_one_release_meets_are_incompatible) {
+    PackageModel model;
+    model.setCatalog({catalogRow("repo1", "app_ui", "1.0", "A", {dep("a"), dep("b")}),
+                      catalogRow("repo1", "a", "1.0", "A1", {dep("c", "<1.0.0")}, {}, "core"),
+                      catalogRow("repo1", "b", "1.0", "B1", {dep("c", ">=2.0.0")}, {}, "core"),
+                      withOlderVersion(catalogRow("repo1", "c", "2.0.0", "C2", {}, {}, "core"), "0.9.0", "C09")});
+    const QVariantMap c = entryIn(model.packagesBroughtBy(model.rowOf("app_ui")), "c");
+    CHECK_EQ(c.value("conflictCause").toString(), QStringLiteral("incompatible"));
+    CHECK(needOf(c, "a").value("anyRelease").toBool());
+    CHECK(needOf(c, "b").value("anyRelease").toBool());
+    CHECK(needOf(c, "a").value("chosen").toBool() != needOf(c, "b").value("chosen").toBool());
+}
+
+TEST(a_version_picked_outside_a_range_says_whose) {
+    PackageModel model;
+    model.setCatalog({catalogRow("repo1", "app_ui", "1.0", "A", {dep("c", "^1.0.0")}),
+                      withOlderVersion(catalogRow("repo1", "c", "2.0.0", "C2", {}, {}, "core"), "1.0.0", "C1")});
+    const QVariantMap c = entryIn(model.packagesBroughtBy(model.rowOf("app_ui"), {}, {{"c", "2.0.0"}}), "c");
+    CHECK_EQ(c.value("conflictCause").toString(), QStringLiteral("picked"));
+    CHECK(!needOf(c, "app_ui").value("chosen").toBool());
+    CHECK(needOf(c, "app_ui").value("anyRelease").toBool());
+}
+
+// In no catalog, and not on disk: nothing can bring it.
+TEST(a_package_no_repository_has_says_who_needs_it) {
+    PackageModel model;
+    model.setCatalog({catalogRow("repo1", "app_ui", "1.0", "A", {dep("ghost", ">=1.0.0")})});
+    const QVariantMap ghost = entryIn(model.packagesBroughtBy(model.rowOf("app_ui")), "ghost");
+    CHECK(!ghost.value("found").toBool());
+    CHECK_EQ(ghost.value("conflictCause").toString(), QStringLiteral("absent"));
+    CHECK_EQ(needOf(ghost, "app_ui").value("range").toString(), QStringLiteral(">=1.0.0"));
+    // On disk with no catalog, at a version that fits: no conflict. It was
+    // one, its version read as "".
+    model.setInstalled({installed("ghost", "1.0.0", "G")});
+    QVariantMap kept = entryIn(model.packagesBroughtBy(model.rowOf("app_ui")), "ghost");
+    CHECK(!kept.value("conflict").toBool());
+    CHECK(!kept.contains("conflictCause"));
+    // One that doesn't fit: no repository has one that does.
+    model.setInstalled({installed("ghost", "0.9.0", "G")});
+    kept = entryIn(model.packagesBroughtBy(model.rowOf("app_ui")), "ghost");
+    CHECK(kept.value("conflict").toBool());
+    CHECK_EQ(kept.value("conflictCause").toString(), QStringLiteral("missing"));
+}
+
+// ── A picked version, and a plan that can't be made ──────────────────────
+
+// App 2.0 needs dep 2.0; the 1.0 on disk needs dep 1.0, which is on disk:
+// picked, nothing changes. Its dependencies were read for 2.0, the version
+// selected when the rows were built, and it offered Upgrade.
+TEST(a_picked_version_counts_its_own_dependencies) {
+    Apps model;
+    model.setCatalog({withManifest(withOlderVersion(catalogRow("repo1", "app", "2.0.0", "A2",
+                                                               {dep("dep", "=2.0.0")}), "1.0.0", "A1"),
+                                   "dependencies", QVariantList{QVariantMap{{"name", "dep"}, {"version", "=1.0.0"}}}, 1),
+                      withOlderVersion(catalogRow("repo1", "dep", "2.0.0", "D2", {}, {}, "core"), "1.0.0", "D1")});
+    model.setInstalled({installed("app", "1.0.0", "A1"), installed("dep", "1.0.0", "D1")});
+    CHECK_EQ(actionOf(model, "app"), RowAction::Upgrade);
+    model.selectVersion(model.rowOf("app", "repo1"), 1);
+    CHECK_EQ(actionOf(model, "app"), RowAction::NoOp);
+    model.selectVersion(model.rowOf("app", "repo1"), 0);
+    CHECK_EQ(actionOf(model, "app"), RowAction::Upgrade);
+}
+
+// Rebuilt while an older release is picked, then the newest picked again:
+// the action is the newest's. The rebuild read the picked one's needs into
+// the status the newest's action comes from.
+TEST(a_refresh_with_an_older_version_picked_keeps_the_newests_status) {
+    Apps model;
+    const QVariantList catalog{
+        withManifest(withOlderVersion(catalogRow("repo1", "app", "2.0.0", "A2", {dep("dep", "=2.0.0")}),
+                                      "1.0.0", "A1"),
+                     "dependencies", QVariantList{QVariantMap{{"name", "dep"}, {"version", "=1.0.0"}}}, 1),
+        withOlderVersion(catalogRow("repo1", "dep", "2.0.0", "D2", {}, {}, "core"), "1.0.0", "D1")};
+    model.setCatalog(catalog);
+    model.setInstalled({installed("app", "2.0.0", "A2"), installed("dep", "1.0.0", "D1")});
+    CHECK_EQ(actionOf(model, "app"), RowAction::Upgrade);
+    model.selectVersion(model.rowOf("app", "repo1"), 1);
+    CHECK_EQ(actionOf(model, "app"), RowAction::Downgrade);
+    model.setCatalog(catalog);
+    CHECK_EQ(statusOf(model, "app", "repo1"), InstallStatus::UpgradeAvailable);
+    model.selectVersion(model.rowOf("app", "repo1"), 0);
+    CHECK_EQ(actionOf(model, "app"), RowAction::Upgrade);
+}
+
+// Broken on disk (a package it needs is missing): whether it can be
+// repaired is its plan's. It was never evaluated, so never blocked.
+TEST(an_installed_app_missing_a_package_no_repository_has_is_blocked) {
+    Apps model;
+    model.setCatalog({catalogRow("repo1", "app", "1.0.0", "A1", {dep("ghost")}),
+                      catalogRow("repo1", "fixable", "1.0.0", "F1", {dep("dep")}),
+                      catalogRow("repo1", "dep", "1.0.0", "D1", {}, {}, "core")});
+    model.setInstalled({installed("app", "1.0.0", "A1"), installed("fixable", "1.0.0", "F1")});
+    model.setMissingDependencies("app", {"ghost"});
+    model.setMissingDependencies("fixable", {"dep"});
+    CHECK(roleOf(model, "app", "blocked", "repo1").toBool());
+    CHECK(!roleOf(model, "fixable", "blocked", "repo1").toBool());
+}
+
+// Chat 0.4.0 needs a Delivery Module no repository has: blocked, so its tile
+// offers no Upgrade it can't make (basecamp#595). Its status still says
+// what is installed.
+TEST(an_upgrade_a_dependency_cant_meet_is_blocked) {
+    Apps model;
+    model.setCatalog({withManifest(withOlderVersion(catalogRow("repo1", "chat", "0.4.0", "C4",
+                                                               {dep("delivery", ">=0.4.0")}), "0.3.0", "C3"),
+                                   "dependencies", QVariantList{QVariantMap{{"name", "delivery"}, {"version", ">=0.3.0"}}}, 1),
+                      catalogRow("repo1", "delivery", "0.3.3", "D33", {}, {}, "core"),
+                      catalogRow("repo1", "notes", "1.0.0", "N1", {dep("ghost")}),
+                      catalogRow("repo1", "maps", "1.0.0", "M1", {dep("delivery")})});
+    model.setInstalled({installed("chat", "0.3.0", "C3"), installed("delivery", "0.3.3", "D33")});
+    CHECK_EQ(statusOf(model, "chat", "repo1"), InstallStatus::UpgradeAvailable);
+    CHECK(roleOf(model, "chat", "blocked", "repo1").toBool());
+    // Not installed, needing what no repository has: blocked too.
+    CHECK(roleOf(model, "notes", "blocked", "repo1").toBool());
+    CHECK(!roleOf(model, "maps", "blocked", "repo1").toBool());
+    // The release on disk picked: nothing to do for it, and the tile still
+    // speaks of the newest, which stays blocked.
+    model.selectVersion(model.rowOf("chat", "repo1"), 1);
+    CHECK_EQ(actionOf(model, "chat"), RowAction::NoOp);
+    CHECK(roleOf(model, "chat", "blocked", "repo1").toBool());
+}
+
+// A catalog as large as the official one, every row's plan worked out on
+// each refresh: well within a frame budget. Each refresh took about half a
+// second there once every row was planned, parsing the same versions and
+// ranges again for each; App Manager refreshes on every read of what is
+// installed. The limit is generous: it is there to catch that, not to time.
+TEST(a_large_catalog_refreshes_quickly) {
+    Apps model;
+    QVariantList catalog;
+    for (int m = 0; m < 20; ++m) {
+        QVariantMap row = catalogRow("repo1", QStringLiteral("mod_%1").arg(m), "1.4.0", QStringLiteral("M%1_4").arg(m),
+                                     {}, {}, "core");
+        for (int v = 3; v >= 0; --v)
+            row = withOlderVersion(row, QStringLiteral("1.%1.0").arg(v), QStringLiteral("M%1_%2").arg(m).arg(v));
+        catalog.append(row);
+    }
+    for (int a = 0; a < 80; ++a) {
+        const QVariantList deps{dep(QStringLiteral("mod_%1").arg(a % 20), ">=1.2.0"),
+                                dep(QStringLiteral("mod_%1").arg((a + 7) % 20), "^1.0.0"),
+                                dep(QStringLiteral("mod_%1").arg((a + 13) % 20), "<9.0.0")};
+        QVariantMap row = catalogRow("repo1", QStringLiteral("app_%1").arg(a), "2.0.0", QStringLiteral("A%1_2").arg(a), deps);
+        row = withOlderVersion(withOlderVersion(row, "1.1.0", QStringLiteral("A%1_1").arg(a)),
+                               "1.0.0", QStringLiteral("A%1_0").arg(a));
+        catalog.append(row);
+    }
+    QVariantList installed;
+    for (int a = 0; a < 80; a += 4)
+        installed.append(fixtures::installed(QStringLiteral("app_%1").arg(a), "1.0.0", QStringLiteral("A%1_0").arg(a)));
+    model.setInstalled(installed);
+    QElapsedTimer timer;
+    timer.start();
+    for (int i = 0; i < 10; ++i) model.setCatalog(catalog);
+    CHECK_EQ(model.rowCount(), 100);
+    CHECK(timer.elapsed() < 2000);
 }
 
 // The old dialog's pickers left out what the download source can't serve.

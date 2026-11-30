@@ -11,6 +11,8 @@ QString stageName(InstallStage stage)
     case InstallStage::Installing:  return QStringLiteral("installing");
     case InstallStage::Installed:   return QStringLiteral("installed");
     case InstallStage::Failed:      return QStringLiteral("failed");
+    case InstallStage::UninstallQueued: return QStringLiteral("uninstall_queued");
+    case InstallStage::Uninstalling:    return QStringLiteral("uninstalling");
     case InstallStage::None:        return QString();
     }
     return QString();
@@ -20,7 +22,8 @@ InstallStage stageFromName(const QString& name)
 {
     for (InstallStage s : {InstallStage::Downloading, InstallStage::Downloaded,
                            InstallStage::Queued, InstallStage::Installing,
-                           InstallStage::Installed, InstallStage::Failed}) {
+                           InstallStage::Installed, InstallStage::Failed,
+                           InstallStage::UninstallQueued, InstallStage::Uninstalling}) {
         if (stageName(s) == name) return s;
     }
     return InstallStage::None;

@@ -177,8 +177,24 @@ struct FakeModules : InstallModules {
         addInstalled(p.value(0), p.value(1), p.value(2));
         done({{"name", p.value(0)}, {"path", "/modules/" + p.value(0)}}, {});
     }
+    // Uninstalls answered only once released, to watch one under way.
+    bool holdUninstalls = false;
+    QList<std::function<void()>> heldUninstalls;
+    void releaseUninstalls()
+    {
+        holdUninstalls = false;
+        for (const auto& uninstall : std::exchange(heldUninstalls, {})) uninstall();
+    }
     void uninstallPackage(const QString& name, std::function<void(const QVariantMap&)> done) override
     {
+        if (holdUninstalls) {
+            heldUninstalls.append([this, name, done] {
+                holdUninstalls = false;
+                uninstallPackage(name, done);
+                holdUninstalls = true;
+            });
+            return;
+        }
         calls << "uninstall " + name;
         if (uninstallFails.contains(name)) {
             done({{"success", false}, {"error", "busy"}});
@@ -400,7 +416,9 @@ TEST(a_required_package_that_failed_installs_nothing) {
     CHECK(r.outcome() == Installer::Outcome::Failed);
     CHECK_EQ(r.error(), QStringLiteral("dep: timed out"));
     CHECK_EQ(r.progress.stage("app"), InstallStage::Failed);
-    CHECK(!r.progress.has("dep"));
+    // Its own row says so, as one that didn't install does.
+    CHECK_EQ(r.progress.stage("dep"), InstallStage::Failed);
+    CHECK_EQ(r.progress.error("dep"), QStringLiteral("timed out"));
 }
 
 TEST(an_optional_package_that_failed_is_left_out) {
@@ -626,6 +644,24 @@ TEST(a_failed_dependency_fails_the_app_and_says_which) {
     CHECK_EQ(r.error(), QStringLiteral("dep: no variant for this platform"));
     CHECK_EQ(r.progress.stage("app"), InstallStage::Failed);
     CHECK_EQ(r.progress.stage("dep"), InstallStage::Failed);
+}
+
+// A dependency that doesn't download fails its row too, with why: only the
+// app's row said so, and the dependency's still offered Install.
+TEST(a_dependency_that_doesnt_download_fails_and_says_why) {
+    Run r;
+    r.modules.serve("app", "2.0.0", "a");
+    r.modules.downloadErrors.insert("dep", "HTTP 404");
+    r.basecamp.decide = [](const QString&, const QVariantMap&) {
+        return approve(planOf({release("dep", "1.0.0", "d"), release("app", "2.0.0", "a")}));
+    };
+    r.installer.install("app", "2.0.0", kRepo);
+    CHECK(r.installs().isEmpty());
+    CHECK(r.outcome() == Installer::Outcome::Failed);
+    CHECK_EQ(r.progress.stage("app"), InstallStage::Failed);
+    CHECK_EQ(r.progress.stage("dep"), InstallStage::Failed);
+    CHECK_EQ(r.progress.error("dep"), QStringLiteral("HTTP 404"));
+    CHECK(r.progress.belongsTo("dep", kRepo));
 }
 
 // Retried without a reload, the failed attempt's row is no part of the new
@@ -1057,20 +1093,339 @@ TEST(a_ticket_answered_with_another_ticket_installs_nothing) {
     CHECK_EQ(r.outcome(), Installer::Outcome::Failed);
 }
 
-// Only a catalog release can wait for its turn; an uninstall is asked about
-// at its turn.
-TEST(only_a_catalog_request_says_it_can_wait) {
+// A local file is asked about at its turn; it can't wait for it.
+TEST(a_local_file_is_asked_about_at_its_turn) {
     Run r;
     r.basecamp.hold = true;
     r.modules.serve("a", "1.0.0", "ha");
+    const QString picked = r.modules.writeFile("picked.lgx", "tool|1.0.0|t|did:jwk:me");
     r.installer.install("a", "1.0.0", kRepo);
-    CHECK(r.basecamp.asked.value(0).params.value("waits").toBool());
-    r.installer.uninstall({"old"});
+    r.installer.installFile(picked);
     CHECK_EQ(r.basecamp.asked.size(), 1);
     r.basecamp.answerNext(refuse("cancelled"));
     SPIN(5);
     CHECK_EQ(r.basecamp.asked.size(), 2);
     CHECK(!r.basecamp.asked.value(1).params.contains("waits"));
+}
+
+// ── An uninstall behind another request ──────────────────────────────────
+
+// Asked about at once, saying it can wait, and nothing goes before its turn.
+// It used to be asked about only at its turn: the click seemed to do nothing.
+TEST(an_uninstall_behind_another_is_asked_about_at_once) {
+    Run r;
+    r.basecamp.hold = true;
+    r.modules.serve("a", "1.0.0", "ha");
+    r.modules.addInstalled("old", "1.0.0", "ho");
+    r.installer.install("a", "1.0.0", kRepo);
+    r.installer.uninstall({"old"});
+    CHECK_EQ(r.basecamp.asked.size(), 2);
+    CHECK_EQ(r.basecamp.asked.value(1).intent, QString::fromLatin1(Consent::kConfirmUninstall));
+    CHECK_EQ(r.basecamp.asked.value(1).params.value("names").toStringList(), QStringList{"old"});
+    CHECK(r.basecamp.asked.value(1).params.value("waits").toBool());
+    CHECK_EQ(r.installer.waiting(), QStringList{"old"});
+    // Approved at once (nothing for Basecamp to wait for): still its turn first.
+    r.basecamp.answerNext(approve(planOf({release("a", "1.0.0", "ha")})));
+    r.basecamp.answerNext(approve({{"names", QStringList{"old"}}}));
+    CHECK_EQ(r.installs(), QStringList{"install a"});
+    CHECK_EQ(r.progress.stage("old"), InstallStage::UninstallQueued);
+    SPIN(5);
+    CHECK_EQ(r.installs(), (QStringList{"install a", "uninstall old"}));
+    CHECK_EQ(r.basecamp.asked.size(), 2);
+    CHECK(!r.installer.isBusy());
+    CHECK(!r.progress.has("old"));
+}
+
+// Approved for its turn: it hands its ticket back then, and removes what
+// that answer names.
+TEST(an_uninstall_approved_for_its_turn_removes_what_its_ticket_then_buys) {
+    Run r;
+    r.basecamp.hold = true;
+    r.modules.serve("a", "1.0.0", "ha");
+    r.modules.addInstalled("app", "1.0.0", "hp");
+    r.modules.addInstalled("dep", "1.0.0", "hd");
+    r.modules.holdDownloads = true;
+    r.installer.install("a", "1.0.0", kRepo);
+    r.installer.uninstall({"app"});
+    r.basecamp.answerNext(approve(planOf({release("a", "1.0.0", "ha")})));
+    r.basecamp.answerNext(approve({{"ticket", "t1"}}));
+    SPIN(5);
+    CHECK_EQ(r.basecamp.asked.size(), 2);
+    CHECK(r.finished.isEmpty());
+    // Its row says so until its turn: the click did something.
+    CHECK_EQ(r.progress.stage("app"), InstallStage::UninstallQueued);
+    CHECK_EQ(r.progress.planStage("app"), InstallStage::UninstallQueued);
+    r.modules.releaseDownloads();
+    SPIN(5);
+    CHECK_EQ(r.basecamp.asked.size(), 3);
+    CHECK_EQ(r.basecamp.asked.value(2).intent, QString::fromLatin1(Consent::kConfirmUninstall));
+    CHECK_EQ(r.basecamp.asked.value(2).params.value("ticket").toString(), QStringLiteral("t1"));
+    CHECK_EQ(r.basecamp.asked.value(2).params.value("names").toStringList(), QStringList{"app"});
+    CHECK_EQ(r.installs(), QStringList{"install a"});
+    CHECK_EQ(r.progress.stage("app"), InstallStage::UninstallQueued);
+    QStringList seen;
+    QObject::connect(&r.progress, &InstallProgress::stageChanged, &r.progress, [&](const QString& name) {
+        seen << name + ":" + stageName(r.progress.stage(name));
+    });
+    QVariantMap goAhead{{"names", QStringList{"app", "dep"}}, {"change", "change-app"}};
+    r.basecamp.answerNext(approve(goAhead));
+    SPIN(5);
+    CHECK_EQ(r.installs(), (QStringList{"install a", "uninstall app", "uninstall dep"}));
+    CHECK(r.changesEnded.contains("change-app"));
+    CHECK(r.outcome() == Installer::Outcome::Done);
+    // Uninstalling while it removes, every package that goes; then nothing.
+    CHECK(seen.contains("app:uninstalling"));
+    CHECK(seen.contains("dep:uninstalling"));
+    CHECK(!r.progress.has("app"));
+    CHECK(!r.progress.has("dep"));
+}
+
+// Declined before its turn: out of the queue at once; the one running goes on.
+TEST(an_uninstall_declined_before_its_turn_leaves_the_queue) {
+    Run r;
+    r.basecamp.hold = true;
+    r.modules.serve("a", "1.0.0", "ha");
+    r.modules.addInstalled("app", "1.0.0", "hp");
+    r.installer.install("a", "1.0.0", kRepo);
+    r.installer.uninstall({"app"});
+    r.basecamp.waiting.takeLast()(refuse("cancelled"));
+    CHECK(r.installer.waiting().isEmpty());
+    CHECK(!r.progress.has("app"));
+    CHECK_EQ(std::get<0>(r.finished.last()), QStringLiteral("app"));
+    CHECK(r.outcome() == Installer::Outcome::Cancelled);
+    CHECK(r.installer.isBusy());
+    r.basecamp.answerNext(approve(planOf({release("a", "1.0.0", "ha")})));
+    SPIN(5);
+    CHECK_EQ(r.installs(), QStringList{"install a"});
+    CHECK_EQ(r.basecamp.asked.size(), 2);
+}
+
+// A second uninstall with a package in common, asked for while the first
+// removes it: that package says Uninstalling until the first ends, then the
+// second's Uninstall queued. It said Uninstall queued while being removed,
+// and the first's end cleared the second's.
+TEST(overlapping_uninstalls_keep_each_others_rows) {
+    Run r;
+    r.basecamp.hold = true;
+    r.modules.holdUninstalls = true;
+    r.modules.addInstalled("x", "1.0.0", "hx");
+    r.modules.addInstalled("y", "1.0.0", "hy");
+    r.modules.addInstalled("shared", "1.0.0", "hs");
+    r.installer.uninstall({"x"});
+    r.basecamp.answerNext(approve({{"names", QStringList{"x", "shared"}}}));
+    CHECK_EQ(r.progress.stage("shared"), InstallStage::Uninstalling);
+    r.installer.uninstall({"y", "shared"});
+    r.basecamp.answerNext(approve({{"ticket", "t2"}}));
+    CHECK_EQ(r.progress.stage("y"), InstallStage::UninstallQueued);
+    CHECK_EQ(r.progress.stage("shared"), InstallStage::Uninstalling);
+    // Removed one at a time: x, then shared.
+    r.modules.releaseUninstalls();
+    r.modules.releaseUninstalls();
+    SPIN(5);
+    CHECK(!r.progress.has("x"));
+    CHECK_EQ(r.progress.stage("y"), InstallStage::UninstallQueued);
+    CHECK_EQ(r.progress.stage("shared"), InstallStage::UninstallQueued);
+}
+
+// An install's rows clear a moment after it succeeds; an uninstall of it
+// queued meanwhile, behind another install, keeps saying so. The cleanup
+// cleared it.
+TEST(an_install_s_cleanup_leaves_a_later_uninstall_alone) {
+    Run r;
+    r.installer.setClearDelay(30);
+    r.basecamp.hold = true;
+    r.modules.serve("a", "1.0.0", "ha");
+    r.modules.serve("b", "1.0.0", "hb");
+    r.installer.install("a", "1.0.0", kRepo);
+    r.basecamp.answerNext(approve(planOf({release("a", "1.0.0", "ha")})));
+    CHECK(r.outcome() == Installer::Outcome::Done);
+    r.modules.holdDownloads = true;
+    r.installer.install("b", "1.0.0", kRepo);
+    SPIN(1);
+    r.installer.uninstall({"a"});
+    r.basecamp.answerNext(approve(planOf({release("b", "1.0.0", "hb")})));
+    r.basecamp.answerNext(approve({{"ticket", "t1"}}));
+    CHECK_EQ(r.progress.stage("a"), InstallStage::UninstallQueued);
+    SPIN(60);
+    CHECK_EQ(r.progress.stage("a"), InstallStage::UninstallQueued);
+}
+
+// A waiting uninstall asked for a package first; the one removing it now
+// says Uninstalling, and the waiting one's Uninstall queued comes back once
+// it ends. It said Uninstall queued while the package was being removed.
+TEST(an_uninstall_removing_a_package_goes_ahead_of_one_waiting_for_it) {
+    Run r;
+    r.basecamp.hold = true;
+    r.modules.holdDownloads = true;
+    r.modules.holdUninstalls = true;
+    r.modules.serve("a", "1.0.0", "ha");
+    r.modules.addInstalled("app_b", "1.0.0", "hb");
+    r.modules.addInstalled("shared", "1.0.0", "hs");
+    r.installer.install("a", "1.0.0", kRepo);
+    r.installer.uninstall({"app_b"});
+    r.installer.uninstall({"shared"});
+    r.basecamp.answerNext(approve(planOf({release("a", "1.0.0", "ha")})));
+    r.basecamp.answerNext(approve({{"names", QStringList{"app_b", "shared"}}}));
+    r.basecamp.answerNext(approve({{"ticket", "t2"}}));
+    CHECK_EQ(r.progress.stage("shared"), InstallStage::UninstallQueued);
+    r.modules.releaseDownloads();
+    SPIN(5);
+    CHECK_EQ(r.progress.stage("shared"), InstallStage::Uninstalling);
+    r.modules.releaseUninstalls();
+    r.modules.releaseUninstalls();
+    SPIN(5);
+    CHECK(!r.progress.has("app_b"));
+    CHECK_EQ(r.progress.stage("shared"), InstallStage::UninstallQueued);
+}
+
+// An uninstall that removes C, and an install of C waiting behind it: while
+// C is removed it says Uninstalling, then Queued for the install again. It
+// said Queued while being removed.
+TEST(an_uninstall_removing_a_package_goes_ahead_of_an_install_waiting) {
+    Run r;
+    r.basecamp.hold = true;
+    r.modules.holdDownloads = true;
+    r.modules.holdUninstalls = true;
+    r.modules.serve("a", "1.0.0", "ha");
+    r.modules.addInstalled("b", "1.0.0", "hb");
+    r.modules.addInstalled("c", "1.0.0", "hc");
+    r.installer.install("a", "1.0.0", kRepo);
+    r.installer.uninstall({"b"});
+    r.installer.install("c", "2.0.0", kRepo);
+    r.basecamp.answerNext(approve(planOf({release("a", "1.0.0", "ha")})));
+    r.basecamp.answerNext(approve({{"names", QStringList{"b", "c"}}}));
+    CHECK_EQ(r.progress.stage("c"), InstallStage::Queued);
+    r.modules.releaseDownloads();
+    SPIN(5);
+    CHECK_EQ(r.progress.stage("c"), InstallStage::Uninstalling);
+    r.modules.releaseUninstalls();
+    r.modules.releaseUninstalls();
+    SPIN(5);
+    CHECK(!r.progress.has("b"));
+    CHECK_EQ(r.progress.stage("c"), InstallStage::Queued);
+}
+
+// The install waiting behind C's removal is cancelled meanwhile: once the
+// removal ends nothing comes back. It came back as Queued with no request
+// behind it, for good.
+TEST(an_install_cancelled_while_its_package_is_removed_leaves_no_row) {
+    Run r;
+    r.basecamp.hold = true;
+    r.modules.holdDownloads = true;
+    r.modules.holdUninstalls = true;
+    r.modules.serve("a", "1.0.0", "ha");
+    r.modules.addInstalled("b", "1.0.0", "hb");
+    r.modules.addInstalled("c", "1.0.0", "hc");
+    r.installer.install("a", "1.0.0", kRepo);
+    r.installer.uninstall({"b"});
+    r.installer.install("c", "2.0.0", kRepo);
+    r.basecamp.answerNext(approve(planOf({release("a", "1.0.0", "ha")})));
+    r.basecamp.answerNext(approve({{"names", QStringList{"b", "c"}}}));
+    r.modules.releaseDownloads();
+    SPIN(5);
+    CHECK_EQ(r.progress.stage("c"), InstallStage::Uninstalling);
+    r.basecamp.answerNext(refuse("cancelled"));
+    CHECK(r.outcome() == Installer::Outcome::Cancelled);
+    r.modules.releaseUninstalls();
+    r.modules.releaseUninstalls();
+    SPIN(5);
+    CHECK(!r.progress.has("c"));
+}
+
+// An install asked for while its package's removal waits: Queued once that
+// removal ends. It was never shown.
+TEST(an_install_asked_for_during_a_removal_shows_once_it_ends) {
+    Run r;
+    r.basecamp.hold = true;
+    r.modules.holdDownloads = true;
+    r.modules.holdUninstalls = true;
+    r.modules.serve("a", "1.0.0", "ha");
+    r.modules.addInstalled("b", "1.0.0", "hb");
+    r.installer.install("a", "1.0.0", kRepo);
+    r.installer.uninstall({"b"});
+    r.basecamp.answerNext(approve(planOf({release("a", "1.0.0", "ha")})));
+    r.basecamp.answerNext(approve({{"names", QStringList{"b"}}}));
+    CHECK_EQ(r.progress.stage("b"), InstallStage::UninstallQueued);
+    r.installer.install("b", "2.0.0", kRepo);
+    CHECK_EQ(r.progress.stage("b"), InstallStage::UninstallQueued);
+    r.modules.releaseDownloads();
+    SPIN(5);
+    CHECK_EQ(r.progress.stage("b"), InstallStage::Uninstalling);
+    r.modules.releaseUninstalls();
+    SPIN(5);
+    CHECK_EQ(r.progress.stage("b"), InstallStage::Queued);
+    CHECK_EQ(r.progress.targetVersion("b"), QStringLiteral("2.0.0"));
+}
+
+// A queued install of c cancelled after a running plan brought c too: the
+// plan's row for c stays. It was cleared, and c dropped out of the plan.
+TEST(cancelling_a_queued_install_leaves_a_running_plans_row) {
+    Run r;
+    r.basecamp.hold = true;
+    r.modules.holdDownloads = true;
+    r.modules.serve("x", "1.0.0", "hx");
+    r.modules.serve("c", "1.0.0", "hc");
+    r.installer.install("x", "1.0.0", kRepo);
+    r.installer.install("c", "1.0.0", kRepo);
+    CHECK(r.progress.isWaiting("c"));
+    r.basecamp.answerNext(approve(planOf({release("c", "1.0.0", "hc"), release("x", "1.0.0", "hx")})));
+    CHECK(!r.progress.isWaiting("c"));
+    r.basecamp.answerNext(refuse("cancelled"));
+    CHECK(r.outcome() == Installer::Outcome::Cancelled);
+    CHECK(r.progress.has("c"));
+    CHECK(r.progress.planStage("x") != InstallStage::None);
+    r.modules.releaseDownloads();
+    SPIN(10);
+    CHECK_EQ(r.installs(), (QStringList{"install c", "install x"}));
+}
+
+// An install asked for while an uninstall of it waits its turn: the row keeps
+// saying the uninstall is queued. It said Queued, as if installing.
+TEST(an_install_doesnt_take_over_a_waiting_uninstalls_row) {
+    Run r;
+    r.basecamp.hold = true;
+    r.modules.holdDownloads = true;
+    r.modules.serve("a", "1.0.0", "ha");
+    r.installer.install("a", "1.0.0", kRepo);
+    r.installer.uninstall({"b"});
+    r.basecamp.answerNext(approve(planOf({release("a", "1.0.0", "ha")})));
+    r.basecamp.answerNext(approve({{"ticket", "t1"}}));
+    CHECK_EQ(r.progress.stage("b"), InstallStage::UninstallQueued);
+    r.installer.install("b", "1.0.0", kRepo);
+    CHECK_EQ(r.progress.stage("b"), InstallStage::UninstallQueued);
+}
+
+// At its turn Basecamp asks again, as what it planned on changed, and the
+// person cancels: nothing goes.
+TEST(an_uninstall_ticket_basecamp_then_declines_removes_nothing) {
+    Run r;
+    r.basecamp.hold = true;
+    r.modules.addInstalled("app", "1.0.0", "hp");
+    r.installer.uninstall({"app"});
+    r.basecamp.answerNext(approve({{"ticket", "t1"}}));
+    CHECK_EQ(r.basecamp.asked.size(), 2);
+    CHECK_EQ(r.progress.stage("app"), InstallStage::UninstallQueued);
+    r.basecamp.answerNext(refuse("cancelled"));
+    SPIN(5);
+    CHECK(r.installs().isEmpty());
+    CHECK(r.outcome() == Installer::Outcome::Cancelled);
+    CHECK(!r.progress.has("app"));
+    CHECK(!r.installer.isBusy());
+}
+
+// A go-ahead answered with another ticket is no go-ahead.
+TEST(an_uninstall_ticket_answered_with_another_ticket_removes_nothing) {
+    Run r;
+    r.basecamp.hold = true;
+    r.modules.addInstalled("app", "1.0.0", "hp");
+    r.installer.uninstall({"app"});
+    r.basecamp.answerNext(approve({{"ticket", "t1"}}));
+    r.basecamp.answerNext(approve({{"ticket", "t2"}}));
+    SPIN(5);
+    CHECK(r.installs().isEmpty());
+    CHECK(r.outcome() == Installer::Outcome::Failed);
+    CHECK(r.error().contains("did not say to go ahead"));
+    CHECK(!r.progress.has("app"));
 }
 
 TEST(asking_twice_asks_once) {
@@ -1209,11 +1564,31 @@ TEST(uninstalling_asks_first_and_reports_each_package) {
     r.installer.uninstall({"a", "b"});
     CHECK_EQ(r.basecamp.asked.value(0).intent, QString::fromLatin1(Consent::kConfirmUninstall));
     CHECK_EQ(r.basecamp.asked.value(0).params.value("names").toStringList(), (QStringList{"a", "b"}));
+    CHECK(r.basecamp.asked.value(0).params.value("waits").toBool());
     CHECK_EQ(r.installs(), (QStringList{"uninstall a", "uninstall b"}));
     CHECK_EQ(r.finished.size(), 2);
     CHECK(std::get<1>(r.finished.value(0)) == Installer::Outcome::Done);
     CHECK(std::get<1>(r.finished.value(1)) == Installer::Outcome::Failed);
     CHECK_EQ(std::get<2>(r.finished.value(1)), QStringLiteral("busy"));
+}
+
+// One that runs at once says Uninstalling while it removes, and nothing
+// once it ends, failed or not.
+TEST(an_uninstall_says_uninstalling_while_it_removes) {
+    Run r;
+    r.modules.addInstalled("app", "1.0.0", "hp");
+    r.modules.uninstallFails << "app";
+    QStringList seen;
+    QObject::connect(&r.progress, &InstallProgress::stageChanged, &r.progress, [&](const QString& name) {
+        seen << name + ":" + stageName(r.progress.stage(name));
+    });
+    r.basecamp.decide = [](const QString&, const QVariantMap&) {
+        return approve({{"names", QStringList{"app"}}});
+    };
+    r.installer.uninstall({"app"});
+    CHECK_EQ(seen, (QStringList{"app:uninstalling", "app:"}));
+    CHECK(!r.progress.has("app"));
+    CHECK(r.outcome() == Installer::Outcome::Failed);
 }
 
 // Basecamp's answer names what goes: an app and what only it needed.

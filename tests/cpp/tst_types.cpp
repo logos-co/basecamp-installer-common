@@ -52,7 +52,7 @@ TEST(install_status_matches) {
 }
 
 TEST(install_stage_matches) {
-    CHECK_EQ(jsCount("InstallStage"), 7);
+    CHECK_EQ(jsCount("InstallStage"), 9);
     CHECK_EQ(js("InstallStage", "None"), toInt(InstallStage::None));
     CHECK_EQ(js("InstallStage", "Downloading"), toInt(InstallStage::Downloading));
     CHECK_EQ(js("InstallStage", "Queued"), toInt(InstallStage::Queued));
@@ -60,6 +60,8 @@ TEST(install_stage_matches) {
     CHECK_EQ(js("InstallStage", "Installed"), toInt(InstallStage::Installed));
     CHECK_EQ(js("InstallStage", "Failed"), toInt(InstallStage::Failed));
     CHECK_EQ(js("InstallStage", "Downloaded"), toInt(InstallStage::Downloaded));
+    CHECK_EQ(js("InstallStage", "UninstallQueued"), toInt(InstallStage::UninstallQueued));
+    CHECK_EQ(js("InstallStage", "Uninstalling"), toInt(InstallStage::Uninstalling));
 }
 
 TEST(row_action_matches) {
@@ -93,7 +95,7 @@ TEST(download_source_matches) {
 }
 
 TEST(stage_names_round_trip) {
-    for (int i = 0; i <= toInt(InstallStage::Downloaded); ++i) {
+    for (int i = 0; i <= toInt(InstallStage::Uninstalling); ++i) {
         const auto s = static_cast<InstallStage>(i);
         CHECK_EQ(stageFromName(stageName(s)), s);
     }

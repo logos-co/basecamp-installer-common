@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Types.h"
+
 #include <QHash>
 #include <QList>
 #include <QObject>
@@ -39,14 +41,15 @@ class PackageModel;
 // A local .lgx: staged as a private copy, shown to Basecamp, and installed
 // only while it is the file Basecamp approved.
 //
-// One request at a time, in the order asked. A catalog install or upgrade
-// asked for while another runs is put to Basecamp at once, saying it can
-// wait (`waits`): Basecamp shows it now, and may approve it for its turn with
-// a ticket, which the request hands back when its turn comes (`ticket`) for
-// the plan to install; Basecamp asks again if what it planned on changed. A
-// local file and an uninstall are asked about at their turn. Progress goes to
-// an InstallProgress; the backend forwards package_downloader's
-// downloadProgress to it.
+// One request at a time, in the order asked. A catalog install or upgrade,
+// or an uninstall, asked for while another runs is put to Basecamp at once,
+// saying it can wait (`waits`): Basecamp shows it now, and may approve it for
+// its turn with a ticket, which the request hands back when its turn comes
+// (`ticket`) for what to install or remove; Basecamp asks again if what it
+// planned on changed. A local file is asked about at its turn. An uninstall
+// approved before its turn says so on its rows (UninstallQueued), then
+// Uninstalling while it removes. Progress goes to an InstallProgress; the
+// backend forwards package_downloader's downloadProgress to it.
 class Installer : public QObject {
     Q_OBJECT
 
@@ -122,6 +125,11 @@ private:
     void stageFile(const JobPtr& job);
     void askFile(const JobPtr& job, const QVariantMap& inspected);
     void askUninstall(const JobPtr& job);
+    // Its turn, with Basecamp's answer to askUninstall().
+    void goOnUninstall(const JobPtr& job);
+    void runUninstall(const JobPtr& job, const QVariantMap& approved);
+    // `names`' rows say the uninstall's stage until it ends.
+    void showRemoval(const JobPtr& job, const QStringList& names, InstallStage stage);
     void uninstallNext(const JobPtr& job, int index);
     void download(const JobPtr& job, int index);
     void hold(const JobPtr& job);
@@ -146,6 +154,7 @@ private:
     int m_confirmRetryMs = 5000;
 
     QHash<QString, int> m_runs;
+    quint64 m_jobs = 0;
     QList<JobPtr> m_queue;
     JobPtr m_current;
     std::unique_ptr<QTemporaryDir> m_staging;
