@@ -83,6 +83,12 @@ public:
         PlanDownloadTransportRole,
         PlanDownloadFellBackRole,
         CatalogIconSha256Role,       // what the fetched icon must hash to
+        // Its newest release can't be planned: a package it needs conflicts,
+        // or no repository has it. Like its status, the newest's, whatever
+        // version is selected; the selected one's plan is packagesBroughtBy()
+        // and its action RowActionRole. Always false unless statuses include
+        // dependencies (setStatusIncludesDependencies()).
+        BlockedRole,
     };
     Q_ENUM(Role)
 
@@ -175,6 +181,9 @@ private:
     void reindex();
     void emitRowsNamed(const QString& name, const QList<int>& roles);
     bool belongs(const QVariantMap& row) const;
+    // A plan `row`'s app started is on its way from `row`'s repository, its
+    // own package in it or not; with none, belongs().
+    bool ownsPlan(const QVariantMap& row) const;
     InstallStatus effectiveStatus(const QVariantMap& row) const;
     RowAction effectiveAction(const QVariantMap& row) const;
 

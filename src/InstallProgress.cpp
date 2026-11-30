@@ -1,5 +1,7 @@
 #include "logos/installer/InstallProgress.h"
 
+#include <algorithm>
+
 namespace logos::installer {
 
 namespace {
@@ -42,6 +44,20 @@ bool InstallProgress::belongsTo(const QString& name, const QString& repositoryUr
     return it->repositoryUrl == repositoryUrl;
 }
 
+bool InstallProgress::hasPlan(const QString& topLevel) const
+{
+    return std::any_of(m_ops.cbegin(), m_ops.cend(),
+                       [&topLevel](const Entry& e) { return e.topLevels.contains(topLevel); });
+}
+
+bool InstallProgress::planBelongsTo(const QString& topLevel, const QString& repositoryUrl) const
+{
+    // The plan's own, not that of an entry of the same name.
+    const QString planned = m_planRepositories.value(topLevel);
+    if (!planned.isEmpty()) return planned == repositoryUrl;
+    return belongsTo(topLevel, repositoryUrl);
+}
+
 InstallStage InstallProgress::stage(const QString& name) const
 {
     const auto it = m_ops.constFind(name);
@@ -59,6 +75,24 @@ bool InstallProgress::isInFlight(const QString& name) const
     default:
         return false;
     }
+}
+
+bool InstallProgress::isRemoving(const QString& name) const
+{
+    const InstallStage s = stage(name);
+    return s == InstallStage::UninstallQueued || s == InstallStage::Uninstalling;
+}
+
+bool InstallProgress::isWaiting(const QString& name) const
+{
+    const auto it = m_ops.constFind(name);
+    return it != m_ops.cend() && it->stage == InstallStage::Queued && it->waiting;
+}
+
+quint64 InstallProgress::removalOwner(const QString& name) const
+{
+    const auto it = m_ops.constFind(name);
+    return it == m_ops.cend() || !isRemoving(name) ? 0 : it->removalOwner;
 }
 
 QString InstallProgress::error(const QString& name) const
@@ -115,6 +149,8 @@ quint64 InstallProgress::planDownloadTotal(const QString& name) const
 
 InstallStage InstallProgress::planStage(const QString& name) const
 {
+    const InstallStage own = stage(name);
+    if (own == InstallStage::UninstallQueued || own == InstallStage::Uninstalling) return own;
     bool matched = false, failed = false, installing = false, onWire = false,
          fetched = false, installed = false, waiting = false;
     int count = 0, installedCount = 0;
@@ -133,6 +169,8 @@ InstallStage InstallProgress::planStage(const QString& name) const
         case InstallStage::Downloading: onWire = true;     break;
         case InstallStage::Downloaded:  fetched = true;    break;
         case InstallStage::Installed:   installed = true; ++installedCount; break;
+        case InstallStage::UninstallQueued:
+        case InstallStage::Uninstalling:
         case InstallStage::None:                           break;
         }
     }
@@ -206,16 +244,31 @@ void InstallProgress::beginOrTrack(const QString& name, const QString& targetVer
     }
 }
 
-void InstallProgress::beginPlan(const QString& topLevel, const QList<PlannedPackage>& plan)
+void InstallProgress::beginPlan(const QString& topLevel, const QList<PlannedPackage>& plan,
+                                const QString& repositoryUrl)
 {
     if (topLevel.isEmpty()) return;
     // A new attempt: what one before it left (it failed, or installed) is no
-    // part of it, the request's own row included.
+    // part of it: the request's own row, its packages', and the finished
+    // entries that still count toward it (an earlier run's whose cleanup a
+    // newer request skipped). All of it first: clear() forgets a plan's
+    // repository once nothing of it is left, and this plan's is recorded after.
     if (has(topLevel) && !isInFlight(topLevel)) clear(topLevel);
+    for (const PlannedPackage& p : plan)
+        if (!p.name.isEmpty() && has(p.name) && !isInFlight(p.name)) clear(p.name);
+    QStringList leftover;
+    for (auto it = m_ops.cbegin(); it != m_ops.cend(); ++it)
+        if (it->topLevels.contains(topLevel) && !isInFlight(it.key())) leftover.append(it.key());
+    for (const QString& name : leftover) {
+        Entry& e = m_ops[name];
+        e.topLevels.remove(topLevel);
+        if (e.topLevels.isEmpty()) clear(name);
+        else if (e.startedByTopLevel == topLevel) e.startedByTopLevel = *e.topLevels.cbegin();
+    }
+    m_planRepositories.insert(topLevel, repositoryUrl);
     bool added = false;
     for (const PlannedPackage& p : plan) {
         if (p.name.isEmpty()) continue;
-        if (has(p.name) && !isInFlight(p.name)) clear(p.name);
         if (!m_ops.contains(p.name)) {
             added = true;
             Entry& e = m_ops[p.name];
@@ -252,12 +305,106 @@ void InstallProgress::setStage(const QString& name, InstallStage stage)
     announceStage(*it);
 }
 
+void InstallProgress::markRemoval(const QString& name, InstallStage stage, quint64 owner)
+{
+    if (name.isEmpty() || owner == 0) return;
+    if (stage != InstallStage::UninstallQueued && stage != InstallStage::Uninstalling) return;
+    const auto found = m_ops.constFind(name);
+    const Entry prior = found == m_ops.cend() ? Entry{} : *found;
+    const bool wasRemoving = isRemoving(name);
+    const bool waitingInstall = !wasRemoving && prior.stage == InstallStage::Queued && prior.waiting;
+    // An install of it in flight says so; one only waiting its turn gives
+    // way to an uninstall removing it now, and says so again after.
+    if (isInFlight(name) && !(waitingInstall && stage == InstallStage::Uninstalling)) return;
+    // Another uninstall's: it says so until it ends, unless this one removes
+    // it now and that one only waits.
+    if (wasRemoving && prior.removalOwner != owner
+        && !(stage == InstallStage::Uninstalling && prior.stage == InstallStage::UninstallQueued))
+        return;
+    if (wasRemoving && prior.removalOwner == owner && prior.stage == stage) return;
+
+    // What an install left of it (failed, or installed) goes; what waits
+    // behind it stays, whatever this uninstall's stage.
+    Entry e;
+    e.name = name;
+    e.stage = stage;
+    e.removalOwner = owner;
+    e.queuedOwner = !wasRemoving ? 0 : prior.removalOwner != owner ? prior.removalOwner : prior.queuedOwner;
+    if (wasRemoving) {
+        e.waitingInstall = prior.waitingInstall;
+        e.waitingVersion = prior.waitingVersion;
+        e.waitingRepository = prior.waitingRepository;
+    } else if (waitingInstall) {
+        e.waitingInstall = true;
+        e.waitingVersion = prior.targetVersion;
+        e.waitingRepository = prior.repositoryUrl;
+    }
+    e.startedByTopLevel = name;
+    e.topLevels.insert(name);
+    const bool added = found == m_ops.cend();
+    m_ops.insert(name, e);
+    // Its row is any of that name: a waiting install's repository comes back
+    // with it.
+    if (waitingInstall) m_planRepositories.remove(name);
+    announceStage(e);
+    emit downloadProgressChanged(name);
+    if (added) emit activeNamesChanged();
+}
+
+void InstallProgress::clearRemoval(const QString& name, quint64 owner)
+{
+    const auto it = m_ops.find(name);
+    if (owner == 0 || it == m_ops.end() || !isRemoving(name)) return;
+    if (it->removalOwner != owner) {
+        if (it->queuedOwner == owner) it->queuedOwner = 0;
+        return;
+    }
+    // The one it took over from still waits: it says so again.
+    if (it->queuedOwner != 0) {
+        it->removalOwner = it->queuedOwner;
+        it->queuedOwner = 0;
+        it->stage = InstallStage::UninstallQueued;
+        announceStage(*it);
+        emit downloadProgressChanged(name);
+        return;
+    }
+    if (it->waitingInstall) {
+        const QString version = it->waitingVersion;
+        const QString repositoryUrl = it->waitingRepository;
+        clear(name);
+        beginWaiting(name, version, repositoryUrl);
+        return;
+    }
+    clear(name);
+}
+
+void InstallProgress::forgetWaiting(const QString& name, const QString& version,
+                                    const QString& repositoryUrl)
+{
+    const auto it = m_ops.find(name);
+    if (it == m_ops.end() || !isRemoving(name) || !it->waitingInstall) return;
+    if (it->waitingVersion == version && it->waitingRepository == repositoryUrl) it->waitingInstall = false;
+}
+
 void InstallProgress::beginWaiting(const QString& name, const QString& version,
                                    const QString& repositoryUrl)
 {
     if (name.isEmpty() || isInFlight(name)) return;
+    // Being removed: that says so until it ends, then this.
+    if (isRemoving(name)) {
+        Entry& e = m_ops[name];
+        e.waitingInstall = true;
+        e.waitingVersion = version;
+        e.waitingRepository = repositoryUrl;
+        return;
+    }
+    // Another plan of that name on its way, from another repository: that
+    // one's row shows it, until it ends.
+    const QString running = m_planRepositories.value(name);
+    if (!running.isEmpty() && running != repositoryUrl && hasPlan(name)) return;
     // A retry: what the attempt before it left goes.
     if (has(name)) clear(name);
+    m_planRepositories.insert(name, repositoryUrl);
     Entry& e = m_ops[name];
     e.name              = name;
     e.repositoryUrl     = repositoryUrl;
@@ -346,6 +493,9 @@ void InstallProgress::clear(const QString& name)
     if (it == m_ops.end()) return;
     const QSet<QString> topLevels = it->topLevels;
     m_ops.erase(it);
+    // A plan with nothing left of it has no repository to remember either.
+    for (const QString& t : topLevels)
+        if (!hasPlan(t)) m_planRepositories.remove(t);
     emit stageChanged(name);
     emit errorChanged(name);
     emit downloadProgressChanged(name);
@@ -361,10 +511,16 @@ void InstallProgress::clear(const QString& name)
 void InstallProgress::clearByTopLevel(const QString& topLevel)
 {
     if (topLevel.isEmpty()) return;
+    m_planRepositories.remove(topLevel);
     bool touched = false;
     QStringList removed;
     for (auto it = m_ops.begin(); it != m_ops.end();) {
         if (!it->topLevels.contains(topLevel)) { ++it; continue; }
+        // An uninstall's, set after that install: not the install's to clear.
+        if (it->stage == InstallStage::UninstallQueued || it->stage == InstallStage::Uninstalling) {
+            ++it;
+            continue;
+        }
         touched = true;
         it->topLevels.remove(topLevel);
         // Another install still needs it.

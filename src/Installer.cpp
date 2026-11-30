@@ -16,6 +16,7 @@
 #include <QUuid>
 
 #include <algorithm>
+#include <utility>
 
 namespace logos::installer {
 
@@ -37,11 +38,13 @@ struct Installer::Job {
     std::shared_ptr<QTemporaryDir> copies;
     QHash<QString, QString> uninstallErrors;
     int run = 0;                // which request for `name` this is
+    quint64 id = 0;             // this request, of all this installer took
     bool shownQueued = false;   // its row says Queued while it waits
-    bool asked = false;         // Install, Upgrade: put to Basecamp
+    bool asked = false;         // Install, Upgrade, Uninstall: put to Basecamp
     bool answered = false;      // and its answer is in
     Consent::Answer answer;
     QString change;             // the change Basecamp approved, by its id
+    QStringList shownRemoving;  // Uninstall: rows showing it, until it ends
     bool keepFiles = false;     // an install that never confirmed may still read them
 };
 
@@ -123,6 +126,7 @@ void Installer::uninstall(const QStringList& names)
 
 void Installer::enqueue(JobPtr job)
 {
+    job->id = ++m_jobs;
     // Asked twice (a double click): once is what was meant. Another version,
     // source or pick is another request.
     const auto same = [&job](const JobPtr& other) {
@@ -133,8 +137,8 @@ void Installer::enqueue(JobPtr job)
     };
     if (same(m_current) || std::any_of(m_queue.cbegin(), m_queue.cend(), same)) return;
     const bool catalog = job->kind == Job::Kind::Install || job->kind == Job::Kind::Upgrade;
-    // Behind another request: its row says so until its turn, and Basecamp
-    // is asked about it now.
+    // Behind another request: Basecamp is asked about it now, and an
+    // install's row says Queued until its turn.
     const bool behind = bool(m_current);
     if (behind && catalog && !m_progress->isInFlight(job->name)) {
         m_progress->beginWaiting(job->name, job->version, job->repositoryUrl);
@@ -142,6 +146,7 @@ void Installer::enqueue(JobPtr job)
     }
     m_queue.append(job);
     if (behind && catalog) askCatalog(job);
+    else if (behind && job->kind == Job::Kind::Uninstall) askUninstall(job);
     startNext();
 }
 
@@ -158,8 +163,11 @@ void Installer::startNext()
         if (!job->asked) askCatalog(job);
         else if (job->answered) goOn(job);
         break;
-    case Job::Kind::File:      stageFile(job);    break;
-    case Job::Kind::Uninstall: askUninstall(job); break;
+    case Job::Kind::File: stageFile(job); break;
+    case Job::Kind::Uninstall:
+        if (!job->asked) askUninstall(job);
+        else if (job->answered) goOnUninstall(job);
+        break;
     }
 }
 
@@ -278,7 +286,7 @@ void Installer::runCatalog(const JobPtr& job, const QVariantMap& approved)
             planned.append({str(row, "name"), str(row, "version"), str(row, "rootHash"),
                             self->sizeOf(row), str(row, "repositoryUrl")});
         }
-        self->m_progress->beginPlan(job->name, planned);
+        self->m_progress->beginPlan(job->name, planned, job->repositoryUrl);
         self->download(job, 0);
     });
 }
@@ -317,6 +325,13 @@ void Installer::hold(const JobPtr& job)
 {
     const QString why = notAsApproved(job->fetched, job->requested, job->plan);
     if (!why.isEmpty()) {
+        // Each package that didn't come says so on its own row, as one that
+        // didn't install does.
+        for (const QVariant& v : job->fetched) {
+            const QVariantMap dl = v.toMap();
+            if (!str(dl, "error").isEmpty() && str(dl, "name") != job->name)
+                m_progress->markFailed(str(dl, "name"), str(dl, "error"), str(dl, "repositoryUrl"));
+        }
         failBefore(job, why);
         return;
     }
@@ -585,28 +600,77 @@ void Installer::askFile(const JobPtr& job, const QVariantMap& inspected)
 
 void Installer::askUninstall(const JobPtr& job)
 {
+    job->asked = true;
+    emit asking(job->name);
+    QPointer<Installer> self(this);
+    // It can hold an approval until its turn: Basecamp asks about it now.
+    m_consent->ask(QLatin1String(Consent::kConfirmUninstall),
+                   {{QStringLiteral("names"), job->names}, {QStringLiteral("waits"), true}},
+        [self, job](const Consent::Answer& answer) {
+            if (!self) return;
+            job->answered = true;
+            job->answer = answer;
+            if (self->m_current == job) self->goOnUninstall(job);
+            else if (!answer.approved) self->drop(job, answer.error);
+            else self->showRemoval(job, job->names, InstallStage::UninstallQueued);
+        });
+}
+
+void Installer::showRemoval(const JobPtr& job, const QStringList& names, InstallStage stage)
+{
+    for (const QString& name : names) {
+        m_progress->markRemoval(name, stage, job->id);
+        if (m_progress->removalOwner(name) == job->id && !job->shownRemoving.contains(name))
+            job->shownRemoving.append(name);
+    }
+}
+
+void Installer::goOnUninstall(const JobPtr& job)
+{
+    if (!job->answer.approved) {
+        endUnapproved(job, job->answer.error);
+        return;
+    }
+    const QString ticket = str(job->answer.data, "ticket");
+    if (ticket.isEmpty()) {
+        runUninstall(job, job->answer.data);
+        return;
+    }
+    // Approved for its turn: the ticket buys what goes now.
+    showRemoval(job, job->names, InstallStage::UninstallQueued);
     emit asking(job->name);
     QPointer<Installer> self(this);
     m_consent->ask(QLatin1String(Consent::kConfirmUninstall),
-                   {{QStringLiteral("names"), job->names}},
+                   {{QStringLiteral("names"), job->names}, {QStringLiteral("ticket"), ticket}},
         [self, job](const Consent::Answer& answer) {
             if (!self) return;
             if (!answer.approved) {
                 self->endUnapproved(job, answer.error);
                 return;
             }
-            job->change = str(answer.data, "change");
-            // What Basecamp approved: an app, and what only it needed.
-            const QStringList approved = answer.data.value(QStringLiteral("names")).toStringList();
-            if (approved.isEmpty() || approved.contains(QString())) {
-                self->end(job, Outcome::Failed, QStringLiteral("Basecamp did not say what to remove, "
-                                                               "so nothing was removed."));
+            if (answer.data.contains(QStringLiteral("ticket"))) {
+                self->end(job, Outcome::Failed, QStringLiteral("Basecamp did not say to go ahead, so "
+                                                               "nothing was removed."));
                 return;
             }
-            job->names = approved;
-            job->names.removeDuplicates();
-            self->uninstallNext(job, 0);
+            self->runUninstall(job, answer.data);
         });
+}
+
+void Installer::runUninstall(const JobPtr& job, const QVariantMap& approved)
+{
+    job->change = str(approved, "change");
+    // What Basecamp approved: an app, and what only it needed.
+    const QStringList names = approved.value(QStringLiteral("names")).toStringList();
+    if (names.isEmpty() || names.contains(QString())) {
+        end(job, Outcome::Failed, QStringLiteral("Basecamp did not say what to remove, "
+                                                 "so nothing was removed."));
+        return;
+    }
+    job->names = names;
+    job->names.removeDuplicates();
+    showRemoval(job, job->names, InstallStage::Uninstalling);
+    uninstallNext(job, 0);
 }
 
 void Installer::uninstallNext(const JobPtr& job, int index)
@@ -670,8 +734,12 @@ void Installer::drop(const JobPtr& job, const QString& error)
 
 void Installer::endUnapproved(const JobPtr& job, const QString& error)
 {
-    if (job->shownQueued && m_progress->stage(job->name) == InstallStage::Queued)
+    // Its own Queued only: a running plan that brings the same package has
+    // joined that entry, and keeps it.
+    if (job->shownQueued && m_progress->isWaiting(job->name))
         m_progress->clear(job->name);
+    // Waiting behind a removal of it: not brought back when that ends.
+    else if (job->shownQueued) m_progress->forgetWaiting(job->name, job->version, job->repositoryUrl);
     if (error == QLatin1String("cancelled")) {
         end(job, Outcome::Cancelled, {});
         return;
@@ -692,6 +760,8 @@ void Installer::end(const JobPtr& job, Outcome outcome, const QString& error)
     }
     job->copies.reset();
     if (m_current == job) m_current.reset();
+    for (const QString& name : std::exchange(job->shownRemoving, {}))
+        m_progress->clearRemoval(name, job->id);
     if (job->kind == Job::Kind::Uninstall && outcome == Outcome::Done) {
         for (const QString& name : job->names) {
             const auto failed = job->uninstallErrors.constFind(name);

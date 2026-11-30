@@ -38,6 +38,14 @@ public:
         bool          fellBackFromStorage = false;
         // A request behind another, before Basecamp is asked about it.
         bool          waiting = false;
+        // UninstallQueued or Uninstalling: the uninstall that set it, and a
+        // waiting one whose Uninstall queued it took over by removing it now.
+        quint64       removalOwner = 0;
+        quint64       queuedOwner = 0;
+        // An install waiting its turn that it took over from, to say so again.
+        bool          waitingInstall = false;
+        QString       waitingVersion;
+        QString       waitingRepository;
     };
 
     // Initialised positionally ({name, version, rootHash, size}): add fields
@@ -55,9 +63,21 @@ public:
     bool has(const QString& name) const { return m_ops.contains(name); }
     // No entry, an entry with no repository, or the same repository.
     bool belongsTo(const QString& name, const QString& repositoryUrl) const;
+    // A plan `topLevel` started is on its way, its own package in it or not
+    // (an app whose install brings only what changed under it).
+    bool hasPlan(const QString& topLevel) const;
+    // That plan is the row's from `repositoryUrl`: the repository the plan
+    // was begun for (beginPlan(), beginWaiting()), else its own entry's.
+    bool planBelongsTo(const QString& topLevel, const QString& repositoryUrl) const;
     InstallStage stage(const QString& name) const;
     // Downloading, Downloaded, Queued or Installing.
     bool isInFlight(const QString& name) const;
+    // UninstallQueued or Uninstalling, and which uninstall says so.
+    bool isRemoving(const QString& name) const;
+    // A request's own Queued, before its turn (beginWaiting()); not one a
+    // running plan has joined.
+    bool isWaiting(const QString& name) const;
+    quint64 removalOwner(const QString& name) const;
     QString error(const QString& name) const;
     QString targetVersion(const QString& name) const;
     QString targetHash(const QString& name) const;
@@ -71,7 +91,8 @@ public:
     quint64 planDownloadTotal(const QString& name) const;
     // One phase for the whole plan: Queued while it waits its turn
     // (beginWaiting()), Downloading until something installs, then
-    // Installing, then Installed; Failed if any package failed.
+    // Installing, then Installed; Failed if any package failed. An uninstall
+    // of `name` (markRemoval()) is its own stage.
     InstallStage planStage(const QString& name) const;
     // The plan's package on the wire now, else `name`'s own.
     QString planDownloadTransport(const QString& name) const;
@@ -88,13 +109,27 @@ public:
     // first bytes; its size seeds the plan's total. One in flight already is
     // joined; what an earlier attempt left of it, or of `topLevel`'s own row
     // (failed, or installed), starts afresh.
-    void beginPlan(const QString& topLevel, const QList<PlannedPackage>& plan);
+    void beginPlan(const QString& topLevel, const QList<PlannedPackage>& plan,
+                   const QString& repositoryUrl = {});
     // A request for `name` waiting its turn behind another, before Basecamp
     // is asked about it: Queued, and so is its plan, until clear() or its
-    // approved plan (beginPlan()). Nothing if `name` is in flight already;
-    // what an earlier attempt left goes.
+    // approved plan (beginPlan()). Nothing if `name` is in flight already, or
+    // another plan of that name is on its way from another repository; being
+    // removed, it says so once the removal ends. What an earlier attempt
+    // left goes.
     void beginWaiting(const QString& name, const QString& version, const QString& repositoryUrl);
     void setStage(const QString& name, InstallStage stage);
+    // An uninstall of `name`, by `owner` (any non-zero id the caller keeps):
+    // UninstallQueued or Uninstalling, until clearRemoval() by the same
+    // owner. Nothing if an install of it is in flight, or another uninstall
+    // says so; but one removing it now takes over an uninstall or an install
+    // that only waits, whose stage comes back when it ends.
+    void markRemoval(const QString& name, InstallStage stage, quint64 owner);
+    void clearRemoval(const QString& name, quint64 owner);
+    // The install of `version` from `repositoryUrl` waiting behind `name`'s
+    // removal ended (it was cancelled): the removal's end doesn't bring its
+    // Queued back. Another install saved there since is kept.
+    void forgetWaiting(const QString& name, const QString& version, const QString& repositoryUrl);
     // Only while Queued or Downloading. A total of 0 keeps the known one; an
     // empty transport keeps the last; "http" after "logos" is a fallback.
     void setDownloadProgress(const QString& name, quint64 received, quint64 total,
@@ -106,7 +141,7 @@ public:
     void finish(const QString& name);
     void clear(const QString& name);
     // Drops `topLevel` from every entry, and the entries no other install
-    // still needs.
+    // still needs. An uninstall's stays: it is that uninstall's to clear.
     void clearByTopLevel(const QString& topLevel);
 
 signals:
@@ -120,6 +155,8 @@ private:
     void announceStage(const Entry& e);
 
     QHash<QString, Entry> m_ops;
+    // The repository each plan's top level installs from.
+    QHash<QString, QString> m_planRepositories;
 };
 
 }  // namespace logos::installer

@@ -739,4 +739,205 @@ TEST(a_package_row_and_a_tile_count_different_things) {
     CHECK_EQ(u64(model, kApp, "planDownloadTotal"), planTotal());
 }
 
+// ── An uninstall ─────────────────────────────────────────────────────────
+
+// Its own stage, the plan's too, and not an install in flight: the row is
+// still installed, and nothing install-related waits on it.
+TEST(an_uninstall_has_its_own_stage) {
+    InstallProgress p;
+    p.markRemoval("app", InstallStage::UninstallQueued, 1);
+    CHECK_EQ(p.stage("app"), InstallStage::UninstallQueued);
+    CHECK_EQ(p.planStage("app"), InstallStage::UninstallQueued);
+    CHECK(!p.isInFlight("app"));
+    CHECK(p.belongsTo("app", "https://any.example/logos-repo.json"));
+    p.markRemoval("app", InstallStage::Uninstalling, 1);
+    CHECK_EQ(p.planStage("app"), InstallStage::Uninstalling);
+    p.clear("app");
+    CHECK(!p.has("app"));
+}
+
+// An install of it in flight keeps its stage; what an earlier install left
+// (it failed) goes.
+TEST(an_uninstall_never_takes_over_an_install_in_flight) {
+    InstallProgress p;
+    beginDownloading(p, "app");
+    p.markRemoval("app", InstallStage::UninstallQueued, 1);
+    CHECK_EQ(p.stage("app"), InstallStage::Downloading);
+    p.markFailed("other", "gone");
+    p.markRemoval("other", InstallStage::UninstallQueued, 1);
+    CHECK_EQ(p.stage("other"), InstallStage::UninstallQueued);
+    CHECK(p.error("other").isEmpty());
+    p.markRemoval("bogus", InstallStage::Queued, 1);
+    CHECK(!p.has("bogus"));
+}
+
+// Each uninstall's stage is its own: another can't take it over or clear it,
+// and an install waiting its turn doesn't replace it (it shows once the
+// removal ends).
+TEST(an_uninstalls_stage_is_its_own) {
+    InstallProgress p;
+    p.markRemoval("shared", InstallStage::Uninstalling, 1);
+    p.markRemoval("shared", InstallStage::UninstallQueued, 2);
+    CHECK_EQ(p.stage("shared"), InstallStage::Uninstalling);
+    CHECK_EQ(p.removalOwner("shared"), quint64(1));
+    p.clearRemoval("shared", 2);
+    CHECK(p.has("shared"));
+    p.beginWaiting("shared", "1.0", {});
+    CHECK_EQ(p.stage("shared"), InstallStage::Uninstalling);
+    // Once the removal ends, the install waiting behind it says so.
+    p.clearRemoval("shared", 1);
+    CHECK_EQ(p.stage("shared"), InstallStage::Queued);
+    // No owner, no stage.
+    p.markRemoval("x", InstallStage::UninstallQueued, 0);
+    CHECK(!p.has("x"));
+}
+
+// A dependency-only plan cleared a package at a time leaves nothing of it:
+// its repository was still remembered.
+TEST(a_plan_cleared_package_by_package_is_gone) {
+    InstallProgress p;
+    p.beginPlan("app", {{"dep", "1.0", "H", 100, "repo1"}}, "repo1");
+    CHECK(p.hasPlan("app"));
+    CHECK(!p.planBelongsTo("app", "repo2"));
+    p.clear("dep");
+    CHECK(!p.hasPlan("app"));
+    // A later plan from another repository is that one's.
+    p.beginPlan("app", {{"dep", "1.0", "H", 100, "repo2"}}, "repo2");
+    CHECK(p.planBelongsTo("app", "repo2"));
+    CHECK(!p.planBelongsTo("app", "repo1"));
+}
+
+// A plan begun after a failure keeps its repository: clearing the failure
+// forgot it, and an empty one matched every row.
+TEST(a_plan_after_a_failure_keeps_its_repository) {
+    InstallProgress p;
+    p.markFailed("app", "Previous failure", "repo1");
+    p.beginPlan("app", {{"dep", "1.0", "H", 100, "repo1"}}, "repo1");
+    CHECK(p.hasPlan("app"));
+    CHECK(p.planBelongsTo("app", "repo1"));
+    CHECK(!p.planBelongsTo("app", "repo2"));
+}
+
+// A dependency-only plan from one repository, and the same name asked for
+// from another meanwhile: the plan stays the first repository's, and the
+// second shows nothing until its turn. It took the plan over.
+TEST(a_same_name_request_from_another_repository_leaves_the_plan_alone) {
+    InstallProgress p;
+    p.beginPlan("app", {{"dep", "1.0", "H", 100, "repo1"}}, "repo1");
+    p.beginWaiting("app", "2.0", "repo2");
+    CHECK(!p.has("app"));
+    CHECK(p.planBelongsTo("app", "repo1"));
+    CHECK(!p.planBelongsTo("app", "repo2"));
+    // From the plan's own repository it waits as before.
+    InstallProgress q;
+    q.beginPlan("app", {{"dep", "1.0", "H", 100, "repo1"}}, "repo1");
+    q.clearByTopLevel("app");
+    q.beginWaiting("app", "2.0", "repo2");
+    CHECK_EQ(q.stage("app"), InstallStage::Queued);
+    CHECK(q.planBelongsTo("app", "repo2"));
+}
+
+// An uninstall removing a package now takes it over from one only waiting
+// for it, and gives it back when it ends; a plan's cleanup leaves an
+// uninstall's entry alone.
+TEST(removing_now_goes_ahead_of_waiting) {
+    InstallProgress p;
+    p.markRemoval("shared", InstallStage::UninstallQueued, 2);
+    p.markRemoval("shared", InstallStage::UninstallQueued, 1);
+    CHECK_EQ(p.removalOwner("shared"), quint64(2));
+    p.markRemoval("shared", InstallStage::Uninstalling, 1);
+    CHECK_EQ(p.stage("shared"), InstallStage::Uninstalling);
+    CHECK_EQ(p.removalOwner("shared"), quint64(1));
+    p.clearRemoval("shared", 1);
+    CHECK_EQ(p.stage("shared"), InstallStage::UninstallQueued);
+    CHECK_EQ(p.removalOwner("shared"), quint64(2));
+    p.clearByTopLevel("shared");
+    CHECK_EQ(p.stage("shared"), InstallStage::UninstallQueued);
+    p.clearRemoval("shared", 2);
+    CHECK(!p.has("shared"));
+}
+
+// A dependency-only plan again, its last package's entry from the first
+// still there: clearing it forgot the new plan's repository.
+TEST(a_repeated_dependency_only_plan_keeps_its_repository) {
+    InstallProgress p;
+    p.beginPlan("app", {{"dep", "1.0", "H1", 100, "repo1"}}, "repo1");
+    p.finish("dep");
+    p.beginPlan("app", {{"dep", "2.0", "H2", 100, "repo1"}}, "repo1");
+    CHECK(p.hasPlan("app"));
+    CHECK(p.planBelongsTo("app", "repo1"));
+    CHECK(!p.planBelongsTo("app", "repo2"));
+}
+
+// An install waiting its turn gives way to an uninstall removing the
+// package now, and says Queued again once that ends.
+TEST(removing_now_goes_ahead_of_an_install_waiting) {
+    InstallProgress p;
+    p.beginWaiting("c", "2.0", "repo1");
+    p.markRemoval("c", InstallStage::UninstallQueued, 1);
+    CHECK_EQ(p.stage("c"), InstallStage::Queued);
+    p.markRemoval("c", InstallStage::Uninstalling, 1);
+    CHECK_EQ(p.stage("c"), InstallStage::Uninstalling);
+    // Removed now: it shows on any row of that name, not only the waiting
+    // install's repository's.
+    CHECK(p.planBelongsTo("c", "repo2"));
+    p.clearRemoval("c", 1);
+    CHECK_EQ(p.stage("c"), InstallStage::Queued);
+    CHECK_EQ(p.planStage("c"), InstallStage::Queued);
+    CHECK_EQ(p.targetVersion("c"), QStringLiteral("2.0"));
+    CHECK(p.belongsTo("c", "repo1"));
+    CHECK(!p.belongsTo("c", "repo2"));
+    CHECK(p.planBelongsTo("c", "repo1"));
+    CHECK(!p.planBelongsTo("c", "repo2"));
+    // An install in flight, though, keeps its row.
+    InstallProgress q;
+    q.beginPlan("c", {{"c", "2.0", "H", 100, "repo1"}}, "repo1");
+    q.markRemoval("c", InstallStage::Uninstalling, 1);
+    CHECK_EQ(q.stage("c"), InstallStage::Queued);
+}
+
+// An install asked for while a removal waits, the removal then starting:
+// the install's Queued comes back after it. Starting dropped it.
+TEST(an_install_waiting_behind_a_removal_survives_its_start) {
+    InstallProgress p;
+    p.markRemoval("c", InstallStage::UninstallQueued, 1);
+    p.beginWaiting("c", "2.0", "repo1");
+    CHECK_EQ(p.stage("c"), InstallStage::UninstallQueued);
+    p.markRemoval("c", InstallStage::Uninstalling, 1);
+    p.clearRemoval("c", 1);
+    CHECK_EQ(p.stage("c"), InstallStage::Queued);
+    CHECK_EQ(p.targetVersion("c"), QStringLiteral("2.0"));
+    // Cancelled meanwhile: nothing comes back.
+    InstallProgress q;
+    q.markRemoval("c", InstallStage::Uninstalling, 1);
+    q.beginWaiting("c", "2.0", "repo1");
+    q.forgetWaiting("c", "2.0", "repo1");
+    q.clearRemoval("c", 1);
+    CHECK(!q.has("c"));
+}
+
+// A second run of an app before the first's rows were cleared: its total
+// counts only what it brings. The first's finished package counted too.
+TEST(a_new_plan_drops_what_an_earlier_run_left) {
+    InstallProgress p;
+    p.beginPlan("app", {{"dep1", "1.0", "H1", 1000, "repo1"}}, "repo1");
+    p.finish("dep1");
+    p.beginPlan("app", {{"dep2", "1.0", "H2", 500, "repo1"}}, "repo1");
+    CHECK_EQ(p.planDownloadTotal("app"), quint64(500));
+    CHECK(!p.has("dep1"));
+}
+
+// Two installs of a package waiting behind its removal: the one saved is
+// the newer request's, and cancelling the other doesn't forget it.
+TEST(forgetting_a_waiting_install_forgets_only_that_one) {
+    InstallProgress p;
+    p.markRemoval("c", InstallStage::Uninstalling, 1);
+    p.beginWaiting("c", "2.0", "repo1");
+    p.beginWaiting("c", "3.0", "repo1");
+    p.forgetWaiting("c", "2.0", "repo1");
+    p.clearRemoval("c", 1);
+    CHECK_EQ(p.stage("c"), InstallStage::Queued);
+    CHECK_EQ(p.targetVersion("c"), QStringLiteral("3.0"));
+}
+
 CHECK_MAIN()

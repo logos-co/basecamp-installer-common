@@ -19,15 +19,18 @@ enum class InstallStatus : int {
     DifferentHash      = 6,
 };
 
-// Where an install of one package is.
+// Where an install of one package is, or its removal.
 enum class InstallStage : int {
-    None        = 0,
-    Downloading = 1,
-    Queued      = 2,
-    Installing  = 3,
-    Installed   = 4,
-    Failed      = 5,
-    Downloaded  = 6,
+    None            = 0,
+    Downloading     = 1,
+    Queued          = 2,
+    Installing      = 3,
+    Installed       = 4,
+    Failed          = 5,
+    Downloaded      = 6,
+    // An uninstall approved, waiting its turn; then being removed.
+    UninstallQueued = 7,
+    Uninstalling    = 8,
 };
 
 // What a row's primary action does for the version it has selected.

@@ -15,6 +15,16 @@ TestCase {
         compare(Stages.stageWord(T.InstallStage.Installing), "Installing…")
         compare(Stages.stageWord(T.InstallStage.Installed), "Installed")
         compare(Stages.stageWord(T.InstallStage.Failed), "Failed")
+        compare(Stages.stageWord(T.InstallStage.UninstallQueued), "Uninstall queued")
+        compare(Stages.stageWord(T.InstallStage.Uninstalling), "Uninstalling…")
+    }
+
+    function test_removing_is_an_uninstalls_stages_only() {
+        verify(Stages.removing(T.InstallStage.UninstallQueued))
+        verify(Stages.removing(T.InstallStage.Uninstalling))
+        verify(!Stages.removing(T.InstallStage.Queued))
+        verify(!Stages.removing(T.InstallStage.Installing))
+        verify(!Stages.removing(T.InstallStage.None))
     }
 
     function test_bytes_while_they_move() {
