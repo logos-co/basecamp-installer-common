@@ -46,6 +46,9 @@ public:
         bool          waitingInstall = false;
         QString       waitingVersion;
         QString       waitingRepository;
+        // Removed, and still Uninstalling a while (settleRemoval()).
+        // Anything new of that name replaces it.
+        bool          settled = false;
     };
 
     // Initialised positionally ({name, version, rootHash, size}): add fields
@@ -72,7 +75,8 @@ public:
     InstallStage stage(const QString& name) const;
     // Downloading, Downloaded, Queued or Installing.
     bool isInFlight(const QString& name) const;
-    // UninstallQueued or Uninstalling, and which uninstall says so.
+    // UninstallQueued or Uninstalling, and which uninstall says so; not a
+    // removal that ended and only still says so (settleRemoval()).
     bool isRemoving(const QString& name) const;
     // A request's own Queued, before its turn (beginWaiting()); not one a
     // running plan has joined.
@@ -126,6 +130,12 @@ public:
     // that only waits, whose stage comes back when it ends.
     void markRemoval(const QString& name, InstallStage stage, quint64 owner);
     void clearRemoval(const QString& name, quint64 owner);
+    // `owner` removed `name`: it stays Uninstalling, as a finished install's
+    // rows stay Installed, until clearSettled() by the same owner or anything
+    // new of that name. False, and nothing, unless `owner`'s removal is under
+    // way with nothing waiting behind it: clearRemoval() brings that back.
+    bool settleRemoval(const QString& name, quint64 owner);
+    void clearSettled(const QString& name, quint64 owner);
     // The install of `version` from `repositoryUrl` waiting behind `name`'s
     // removal ended (it was cancelled): the removal's end doesn't bring its
     // Queued back. Another install saved there since is kept.
@@ -153,6 +163,8 @@ signals:
 
 private:
     void announceStage(const Entry& e);
+    // A settled removal of `name` goes before anything new of it begins.
+    void dropSettled(const QString& name);
 
     QHash<QString, Entry> m_ops;
     // The repository each plan's top level installs from.

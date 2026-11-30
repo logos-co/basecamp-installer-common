@@ -79,8 +79,9 @@ bool InstallProgress::isInFlight(const QString& name) const
 
 bool InstallProgress::isRemoving(const QString& name) const
 {
-    const InstallStage s = stage(name);
-    return s == InstallStage::UninstallQueued || s == InstallStage::Uninstalling;
+    const auto it = m_ops.constFind(name);
+    return it != m_ops.cend() && !it->settled
+        && (it->stage == InstallStage::UninstallQueued || it->stage == InstallStage::Uninstalling);
 }
 
 bool InstallProgress::isWaiting(const QString& name) const
@@ -208,6 +209,7 @@ void InstallProgress::begin(const QString& name, const QString& targetVersion,
                             const QString& repositoryUrl)
 {
     if (name.isEmpty()) return;
+    dropSettled(name);
     const bool added = !m_ops.contains(name);
     Entry& e = m_ops[name];
     e.name              = name;
@@ -229,6 +231,7 @@ void InstallProgress::beginOrTrack(const QString& name, const QString& targetVer
                                    const QString& repositoryUrl)
 {
     if (name.isEmpty()) return;
+    dropSettled(name);
     if (!m_ops.contains(name)) {
         begin(name, targetVersion, targetHash, startedByTopLevel, repositoryUrl);
         return;
@@ -309,6 +312,7 @@ void InstallProgress::markRemoval(const QString& name, InstallStage stage, quint
 {
     if (name.isEmpty() || owner == 0) return;
     if (stage != InstallStage::UninstallQueued && stage != InstallStage::Uninstalling) return;
+    dropSettled(name);
     const auto found = m_ops.constFind(name);
     const Entry prior = found == m_ops.cend() ? Entry{} : *found;
     const bool wasRemoving = isRemoving(name);
@@ -378,6 +382,28 @@ void InstallProgress::clearRemoval(const QString& name, quint64 owner)
     clear(name);
 }
 
+bool InstallProgress::settleRemoval(const QString& name, quint64 owner)
+{
+    const auto it = m_ops.find(name);
+    if (owner == 0 || it == m_ops.end() || it->stage != InstallStage::Uninstalling
+        || it->removalOwner != owner || it->queuedOwner != 0 || it->waitingInstall)
+        return false;
+    it->settled = true;
+    return true;
+}
+
+void InstallProgress::clearSettled(const QString& name, quint64 owner)
+{
+    const auto it = m_ops.constFind(name);
+    if (it != m_ops.cend() && it->settled && it->removalOwner == owner) clear(name);
+}
+
+void InstallProgress::dropSettled(const QString& name)
+{
+    const auto it = m_ops.constFind(name);
+    if (it != m_ops.cend() && it->settled) clear(name);
+}
+
 void InstallProgress::forgetWaiting(const QString& name, const QString& version,
                                     const QString& repositoryUrl)
 {
@@ -389,7 +415,9 @@ void InstallProgress::forgetWaiting(const QString& name, const QString& version,
 void InstallProgress::beginWaiting(const QString& name, const QString& version,
                                    const QString& repositoryUrl)
 {
-    if (name.isEmpty() || isInFlight(name)) return;
+    if (name.isEmpty()) return;
+    dropSettled(name);
+    if (isInFlight(name)) return;
     // Being removed: that says so until it ends, then this.
     if (isRemoving(name)) {
         Entry& e = m_ops[name];

@@ -927,6 +927,97 @@ TEST(a_new_plan_drops_what_an_earlier_run_left) {
     CHECK(!p.has("dep1"));
 }
 
+// A removal that ended says so until it is cleared, unless anything new of
+// that package comes first: that shows, and the clear leaves it.
+static void removedApp(InstallProgress& p)
+{
+    p.markRemoval("app", InstallStage::Uninstalling, 1);
+    CHECK(p.settleRemoval("app", 1));
+}
+
+// It was refused: the package said it was still being removed.
+TEST(a_new_uninstall_of_a_removed_package_shows) {
+    InstallProgress p;
+    removedApp(p);
+    p.markRemoval("app", InstallStage::UninstallQueued, 2);
+    CHECK_EQ(p.stage("app"), InstallStage::UninstallQueued);
+    CHECK_EQ(p.removalOwner("app"), quint64(2));
+    p.clearSettled("app", 1);
+    CHECK_EQ(p.stage("app"), InstallStage::UninstallQueued);
+}
+
+// It hid behind the removal until that was cleared.
+TEST(an_install_waiting_for_a_removed_package_shows) {
+    InstallProgress p;
+    removedApp(p);
+    p.beginWaiting("app", "1.0.0", "repo");
+    CHECK_EQ(p.stage("app"), InstallStage::Queued);
+    p.clearSettled("app", 1);
+    CHECK_EQ(p.stage("app"), InstallStage::Queued);
+}
+
+TEST(an_install_plan_of_a_removed_package_shows) {
+    InstallProgress p;
+    removedApp(p);
+    p.beginPlan("app", {{"app", "1.0.0", "h", 10, "repo"}}, "repo");
+    CHECK_EQ(p.stage("app"), InstallStage::Queued);
+    p.clearSettled("app", 1);
+    CHECK_EQ(p.stage("app"), InstallStage::Queued);
+}
+
+TEST(a_download_of_a_removed_package_shows) {
+    InstallProgress p;
+    removedApp(p);
+    p.beginOrTrack("app", "1.0.0", "h", "other", "repo");
+    CHECK_EQ(p.stage("app"), InstallStage::Downloading);
+    p.clearSettled("app", 1);
+    CHECK_EQ(p.stage("app"), InstallStage::Downloading);
+}
+
+TEST(an_install_of_a_removed_package_shows) {
+    InstallProgress p;
+    removedApp(p);
+    p.begin("app", "1.0.0", "h", "app", "repo");
+    CHECK_EQ(p.stage("app"), InstallStage::Downloading);
+    p.clearSettled("app", 1);
+    CHECK_EQ(p.stage("app"), InstallStage::Downloading);
+}
+
+// It only says so: nothing is being removed any more.
+TEST(a_removed_package_is_no_longer_being_removed) {
+    InstallProgress p;
+    removedApp(p);
+    CHECK_EQ(p.stage("app"), InstallStage::Uninstalling);
+    CHECK(!p.isRemoving("app"));
+    CHECK_EQ(p.removalOwner("app"), quint64(0));
+}
+
+// Only the uninstall that removed it clears it.
+TEST(a_removed_package_is_cleared_by_its_own_uninstall) {
+    InstallProgress p;
+    removedApp(p);
+    p.clearSettled("app", 2);
+    CHECK_EQ(p.stage("app"), InstallStage::Uninstalling);
+    p.clearSettled("app", 1);
+    CHECK(!p.has("app"));
+}
+
+// Only a removal under way, by that uninstall, with nothing waiting behind
+// it, settles: what waits shows once it ends (clearRemoval()).
+TEST(only_a_removal_with_nothing_behind_it_settles) {
+    InstallProgress p;
+    p.markRemoval("a", InstallStage::UninstallQueued, 1);
+    CHECK(!p.settleRemoval("a", 1));
+    p.markRemoval("b", InstallStage::UninstallQueued, 1);
+    p.markRemoval("b", InstallStage::Uninstalling, 2);
+    CHECK(!p.settleRemoval("b", 1));
+    CHECK(!p.settleRemoval("b", 2));
+    p.beginWaiting("c", "1.0.0", "repo");
+    p.markRemoval("c", InstallStage::Uninstalling, 3);
+    CHECK(!p.settleRemoval("c", 3));
+    CHECK(!p.settleRemoval("none", 4));
+}
+
 // Two installs of a package waiting behind its removal: the one saved is
 // the newer request's, and cancelling the other doesn't forget it.
 TEST(forgetting_a_waiting_install_forgets_only_that_one) {

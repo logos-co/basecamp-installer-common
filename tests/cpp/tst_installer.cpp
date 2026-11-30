@@ -291,6 +291,17 @@ struct Run {
     QString error() const { return finished.isEmpty() ? QString() : std::get<2>(finished.last()); }
 };
 
+// Removed: Uninstalling until the clear delay (kSettleMs, set by the test),
+// then nothing.
+constexpr int kSettleMs = 200;
+
+bool settlesThenGoes(Run& r, const QString& name)
+{
+    if (r.progress.stage(name) != InstallStage::Uninstalling) return false;
+    SPIN(kSettleMs + 50);
+    return !r.progress.has(name);
+}
+
 }  // namespace
 
 // ── Installed only as approved ───────────────────────────────────────────
@@ -1114,6 +1125,7 @@ TEST(a_local_file_is_asked_about_at_its_turn) {
 // It used to be asked about only at its turn: the click seemed to do nothing.
 TEST(an_uninstall_behind_another_is_asked_about_at_once) {
     Run r;
+    r.installer.setClearDelay(kSettleMs);
     r.basecamp.hold = true;
     r.modules.serve("a", "1.0.0", "ha");
     r.modules.addInstalled("old", "1.0.0", "ho");
@@ -1133,13 +1145,14 @@ TEST(an_uninstall_behind_another_is_asked_about_at_once) {
     CHECK_EQ(r.installs(), (QStringList{"install a", "uninstall old"}));
     CHECK_EQ(r.basecamp.asked.size(), 2);
     CHECK(!r.installer.isBusy());
-    CHECK(!r.progress.has("old"));
+    CHECK(settlesThenGoes(r, "old"));
 }
 
 // Approved for its turn: it hands its ticket back then, and removes what
 // that answer names.
 TEST(an_uninstall_approved_for_its_turn_removes_what_its_ticket_then_buys) {
     Run r;
+    r.installer.setClearDelay(kSettleMs);
     r.basecamp.hold = true;
     r.modules.serve("a", "1.0.0", "ha");
     r.modules.addInstalled("app", "1.0.0", "hp");
@@ -1173,10 +1186,12 @@ TEST(an_uninstall_approved_for_its_turn_removes_what_its_ticket_then_buys) {
     CHECK_EQ(r.installs(), (QStringList{"install a", "uninstall app", "uninstall dep"}));
     CHECK(r.changesEnded.contains("change-app"));
     CHECK(r.outcome() == Installer::Outcome::Done);
-    // Uninstalling while it removes, every package that goes; then nothing.
+    // Uninstalling while it removes, every package that goes, until the
+    // clear delay; then nothing.
     CHECK(seen.contains("app:uninstalling"));
     CHECK(seen.contains("dep:uninstalling"));
-    CHECK(!r.progress.has("app"));
+    CHECK_EQ(r.progress.stage("dep"), InstallStage::Uninstalling);
+    CHECK(settlesThenGoes(r, "app"));
     CHECK(!r.progress.has("dep"));
 }
 
@@ -1206,6 +1221,7 @@ TEST(an_uninstall_declined_before_its_turn_leaves_the_queue) {
 // and the first's end cleared the second's.
 TEST(overlapping_uninstalls_keep_each_others_rows) {
     Run r;
+    r.installer.setClearDelay(kSettleMs);
     r.basecamp.hold = true;
     r.modules.holdUninstalls = true;
     r.modules.addInstalled("x", "1.0.0", "hx");
@@ -1222,8 +1238,9 @@ TEST(overlapping_uninstalls_keep_each_others_rows) {
     r.modules.releaseUninstalls();
     r.modules.releaseUninstalls();
     SPIN(5);
-    CHECK(!r.progress.has("x"));
     CHECK_EQ(r.progress.stage("y"), InstallStage::UninstallQueued);
+    CHECK_EQ(r.progress.stage("shared"), InstallStage::UninstallQueued);
+    CHECK(settlesThenGoes(r, "x"));
     CHECK_EQ(r.progress.stage("shared"), InstallStage::UninstallQueued);
 }
 
@@ -1255,6 +1272,7 @@ TEST(an_install_s_cleanup_leaves_a_later_uninstall_alone) {
 // it ends. It said Uninstall queued while the package was being removed.
 TEST(an_uninstall_removing_a_package_goes_ahead_of_one_waiting_for_it) {
     Run r;
+    r.installer.setClearDelay(kSettleMs);
     r.basecamp.hold = true;
     r.modules.holdDownloads = true;
     r.modules.holdUninstalls = true;
@@ -1274,7 +1292,8 @@ TEST(an_uninstall_removing_a_package_goes_ahead_of_one_waiting_for_it) {
     r.modules.releaseUninstalls();
     r.modules.releaseUninstalls();
     SPIN(5);
-    CHECK(!r.progress.has("app_b"));
+    CHECK_EQ(r.progress.stage("shared"), InstallStage::UninstallQueued);
+    CHECK(settlesThenGoes(r, "app_b"));
     CHECK_EQ(r.progress.stage("shared"), InstallStage::UninstallQueued);
 }
 
@@ -1283,6 +1302,7 @@ TEST(an_uninstall_removing_a_package_goes_ahead_of_one_waiting_for_it) {
 // said Queued while being removed.
 TEST(an_uninstall_removing_a_package_goes_ahead_of_an_install_waiting) {
     Run r;
+    r.installer.setClearDelay(kSettleMs);
     r.basecamp.hold = true;
     r.modules.holdDownloads = true;
     r.modules.holdUninstalls = true;
@@ -1301,7 +1321,8 @@ TEST(an_uninstall_removing_a_package_goes_ahead_of_an_install_waiting) {
     r.modules.releaseUninstalls();
     r.modules.releaseUninstalls();
     SPIN(5);
-    CHECK(!r.progress.has("b"));
+    CHECK_EQ(r.progress.stage("c"), InstallStage::Queued);
+    CHECK(settlesThenGoes(r, "b"));
     CHECK_EQ(r.progress.stage("c"), InstallStage::Queued);
 }
 
@@ -1310,6 +1331,7 @@ TEST(an_uninstall_removing_a_package_goes_ahead_of_an_install_waiting) {
 // behind it, for good.
 TEST(an_install_cancelled_while_its_package_is_removed_leaves_no_row) {
     Run r;
+    r.installer.setClearDelay(kSettleMs);
     r.basecamp.hold = true;
     r.modules.holdDownloads = true;
     r.modules.holdUninstalls = true;
@@ -1329,7 +1351,7 @@ TEST(an_install_cancelled_while_its_package_is_removed_leaves_no_row) {
     r.modules.releaseUninstalls();
     r.modules.releaseUninstalls();
     SPIN(5);
-    CHECK(!r.progress.has("c"));
+    CHECK(settlesThenGoes(r, "c"));
 }
 
 // An install asked for while its package's removal waits: Queued once that
@@ -1589,6 +1611,66 @@ TEST(an_uninstall_says_uninstalling_while_it_removes) {
     CHECK_EQ(seen, (QStringList{"app:uninstalling", "app:"}));
     CHECK(!r.progress.has("app"));
     CHECK(r.outcome() == Installer::Outcome::Failed);
+}
+
+// A package removed says Uninstalling for as long as one installed says
+// Installed: until the installed packages were read again, its row showed it
+// installed, Uninstall and all. One that failed shows as it is at once.
+TEST(a_removed_package_says_so_for_the_clear_delay) {
+    Run r;
+    r.installer.setClearDelay(kSettleMs);
+    r.modules.addInstalled("app", "1.0.0", "ha");
+    r.modules.addInstalled("dep", "1.0.0", "hd");
+    r.modules.uninstallFails << "dep";
+    r.basecamp.decide = [](const QString&, const QVariantMap&) {
+        return approve({{"names", QStringList{"app", "dep"}}});
+    };
+    r.installer.uninstall({"app"});
+    CHECK_EQ(r.finished.size(), 2);
+    CHECK(!r.progress.has("dep"));
+    CHECK(settlesThenGoes(r, "app"));
+}
+
+// Nothing waits for it: the request behind the uninstall goes ahead at once,
+// and Basecamp hears the change ended.
+TEST(the_request_after_an_uninstall_goes_at_once) {
+    Run r;
+    r.installer.setClearDelay(kSettleMs);
+    r.basecamp.hold = true;
+    r.modules.holdUninstalls = true;
+    r.modules.addInstalled("app", "1.0.0", "ha");
+    r.modules.serve("b", "1.0.0", "hb");
+    r.installer.uninstall({"app"});
+    r.basecamp.answerNext(approve({{"names", QStringList{"app"}}, {"change", "change-app"}}));
+    r.installer.install("b", "1.0.0", kRepo);
+    r.basecamp.answerNext(approve(planOf({release("b", "1.0.0", "hb")})));
+    r.modules.releaseUninstalls();
+    SPIN(5);
+    CHECK(r.changesEnded.contains("change-app"));
+    CHECK_EQ(r.installs(), (QStringList{"uninstall app", "install b"}));
+    CHECK_EQ(r.progress.stage("app"), InstallStage::Uninstalling);
+}
+
+// An install of the package asked for just after its removal shows at once,
+// and the removal's clear leaves it.
+TEST(an_install_just_after_a_removal_shows_and_stays) {
+    Run r;
+    r.installer.setClearDelay(kSettleMs);
+    r.modules.holdDownloads = true;
+    r.modules.addInstalled("app", "1.0.0", "ha");
+    r.modules.serve("app", "1.0.0", "ha");
+    r.basecamp.decide = [](const QString& intent, const QVariantMap&) {
+        return intent == QLatin1String(Consent::kConfirmUninstall)
+            ? approve({{"names", QStringList{"app"}}})
+            : approve(planOf({release("app", "1.0.0", "ha")}));
+    };
+    r.installer.uninstall({"app"});
+    CHECK_EQ(r.progress.stage("app"), InstallStage::Uninstalling);
+    r.installer.install("app", "1.0.0", kRepo);
+    SPIN(5);
+    CHECK(r.progress.isInFlight("app"));
+    SPIN(kSettleMs + 50);
+    CHECK(r.progress.isInFlight("app"));
 }
 
 // Basecamp's answer names what goes: an app and what only it needed.
