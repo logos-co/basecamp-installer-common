@@ -59,6 +59,15 @@ TestCase {
                 "Installing…")
     }
 
+    // An action whose version can't be planned (basecamp#595).
+    function test_blocked_words() {
+        compare(Stages.blockedWord(T.RowAction.Upgrade), "Can't upgrade")
+        compare(Stages.blockedWord(T.RowAction.Downgrade), "Can't downgrade")
+        compare(Stages.blockedWord(T.RowAction.Reinstall), "Can't reinstall")
+        compare(Stages.blockedWord(T.RowAction.Install), "Not available")
+        compare(Stages.blockedWord(T.RowAction.Retry), "Not available")
+    }
+
     function test_action_words() {
         compare(Stages.actionWord(T.RowAction.Install), "Install")
         compare(Stages.actionWord(T.RowAction.Upgrade), "Upgrade")

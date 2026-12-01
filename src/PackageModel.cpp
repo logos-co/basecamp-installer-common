@@ -134,6 +134,7 @@ struct Brought {
     int row = -1;            // -1: no catalog has it
     int version = -1;        // into the row's availableVersions
     bool picked = false;     // the version the person picked
+    bool kept = false;       // on disk, fitting what is asked of it: left as it is
     bool conflict = false;   // it doesn't satisfy every range asked of it
     bool optional = false;
     bool selected = false;   // an optional package: it comes
@@ -154,8 +155,14 @@ struct Brought {
 // optional packages any of them offers, a ticked one with what it needs.
 class Resolution {
 public:
-    Resolution(const QList<QVariantMap>& rows, const QHash<QString, QVariantMap>& installed)
-        : m_rows(rows), m_installed(installed)
+    // `keepsInstalled`: as Basecamp plans Package Manager's requests, a
+    // package on disk at a version fitting every range asked of it stays, and
+    // what it needs isn't looked at again (package_downloader keeps a
+    // satisfied installed dependency). App Manager's requests install the
+    // newest.
+    Resolution(const QList<QVariantMap>& rows, const QHash<QString, QVariantMap>& installed,
+               bool keepsInstalled = false)
+        : m_rows(rows), m_installed(installed), m_keepsInstalled(keepsInstalled)
     {
         for (int i = 0; i < rows.size(); ++i) {
             m_byKey.insert(keyOf(rows.at(i)), i);
@@ -197,7 +204,9 @@ public:
                     const QString pick = versions.value(b.name).toString();
                     const int picked = pick.isEmpty() ? -1 : indexOfVersion(m_rows.at(b.row), pick);
                     b.picked = picked >= 0;
+                    b.kept = !b.picked && chosen.value(b.name) == kKept;
                     b.version = b.picked ? picked
+                              : b.kept   ? indexOfVersion(m_rows.at(b.row), installedVersionOf(b.name))
                                          : chosen.value(b.name, newestSatisfying(m_rows.at(b.row), asked.value(b.name)));
                 }
                 at.insert(b.name, out.size());
@@ -209,7 +218,7 @@ public:
                 QList<int> queue{from};
                 while (!queue.isEmpty()) {
                     const Brought b = out.at(queue.takeFirst());
-                    if (b.row < 0) continue;
+                    if (b.row < 0 || b.kept) continue;
                     for (const QVariant& v : dependenciesAt(m_rows.at(b.row), b.version,
                                                             QStringLiteral("dependencies"))) {
                         const QVariantMap dep = v.toMap();
@@ -262,7 +271,8 @@ public:
             QHash<QString, int> next;
             for (const Brought& b : std::as_const(out))
                 if (b.row >= 0 && b.row != subject && !b.picked)
-                    next.insert(b.name, newestSatisfying(m_rows.at(b.row), asked.value(b.name)));
+                    next.insert(b.name, keeps(b, asked.value(b.name))
+                                            ? kKept : newestSatisfying(m_rows.at(b.row), asked.value(b.name)));
             if (next == chosen) break;
             chosen = next;
         }
@@ -300,6 +310,7 @@ public:
     QString versionOf(const Brought& b) const
     {
         if (b.row < 0) return {};
+        if (b.kept) return installedVersionOf(b.name);
         const QVariantMap& row = m_rows.at(b.row);
         // A copy no catalog lists: the version on disk.
         if (row.value(QStringLiteral("availableVersions")).toList().isEmpty())
@@ -309,6 +320,20 @@ public:
 
 private:
     static constexpr int kPasses = 8;
+    static constexpr int kKept = -2;   // in `chosen`: the copy on disk
+
+    QString installedVersionOf(const QString& name) const
+    {
+        return m_installed.value(name).value(QStringLiteral("version")).toString();
+    }
+
+    // A required package to leave as it is on disk.
+    bool keeps(const Brought& b, const QStringList& ranges) const
+    {
+        if (!m_keepsInstalled || b.optional) return false;
+        const QString version = installedVersionOf(b.name);
+        return !version.isEmpty() && satisfiesAll(version, ranges);
+    }
 
     // The app's repository first, then any.
     int find(const QString& repo, const QString& name) const
@@ -319,6 +344,7 @@ private:
 
     const QList<QVariantMap>& m_rows;
     const QHash<QString, QVariantMap>& m_installed;
+    const bool m_keepsInstalled;
     QHash<QString, int> m_byKey;
     QHash<QString, int> m_byName;
 };
@@ -327,7 +353,8 @@ private:
 // the packages on disk, and whether that plan can be made at all.
 struct PlanState {
     InstallStatus dependencies = InstallStatus::Installed;
-    bool blocked = false;   // a package it needs conflicts, or no repository has it
+    bool blocked = false;     // a package it needs conflicts, or no repository has it
+    QList<Brought> blockers;  // those packages
 };
 
 PlanState planStateOf(const QList<QVariantMap>& rows, const Resolution& resolution, int i,
@@ -338,6 +365,7 @@ PlanState planStateOf(const QList<QVariantMap>& rows, const Resolution& resoluti
         if (b.row == i || b.optional) continue;
         if (b.conflict || b.cause == QLatin1String("absent")) {
             state.blocked = true;
+            state.blockers.append(b);
             continue;
         }
         if (b.row < 0) continue;
@@ -351,6 +379,60 @@ PlanState planStateOf(const QList<QVariantMap>& rows, const Resolution& resoluti
                                                      v.value(QStringLiteral("rootHash")).toString()));
     }
     return state;
+}
+
+// What keeps `b` from being planned, for the details to say
+// (Availability.js conflictText()).
+void insertWhy(QVariantMap& e, const QList<QVariantMap>& rows, const Resolution& resolution,
+               const Brought& b)
+{
+    e.insert(QStringLiteral("conflictCause"), b.cause);
+    const QVariantList versions = b.row >= 0
+        ? rows.at(b.row).value(QStringLiteral("availableVersions")).toList() : QVariantList{};
+    const QString chosen = resolution.versionOf(b);
+    QVariantList needs;
+    for (const Ask& a : b.asks) {
+        // Whether any release fits this range alone, and whether the
+        // version the plan would bring does.
+        const bool anyRelease = std::any_of(versions.cbegin(), versions.cend(), [&a](const QVariant& v) {
+            return satisfiesAll(v.toMap().value(QStringLiteral("version")).toString(), {a.range});
+        });
+        needs.append(QVariantMap{{QStringLiteral("name"), a.name},
+                                 {QStringLiteral("displayName"), a.displayName},
+                                 {QStringLiteral("version"), a.version},
+                                 {QStringLiteral("range"), a.range},
+                                 {QStringLiteral("anyRelease"), anyRelease},
+                                 {QStringLiteral("chosen"),
+                                  !chosen.isEmpty() && satisfiesAll(chosen, {a.range})}});
+    }
+    e.insert(QStringLiteral("needs"), needs);
+    e.insert(QStringLiteral("newestVersion"),
+             versions.isEmpty() ? QString()
+                                : versions.first().toMap().value(QStringLiteral("version")).toString());
+    // The repository that was searched, by its name: another may have more,
+    // and the words mustn't speak for it.
+    if (b.row >= 0) {
+        const QVariantMap& from = rows.at(b.row);
+        const QString shown = str(from, "repositoryDisplayName");
+        e.insert(QStringLiteral("newestIn"), shown.isEmpty() ? str(from, "repositoryName") : shown);
+    }
+}
+
+// A plan's blockers, each as packagesBroughtBy() lists it.
+QVariantList blockedByOf(const QList<QVariantMap>& rows, const Resolution& resolution,
+                         const PlanState& state)
+{
+    QVariantList out;
+    for (const Brought& b : state.blockers) {
+        QVariantMap e{{QStringLiteral("name"), b.name},
+                      {QStringLiteral("displayName"), b.row >= 0 ? str(rows.at(b.row), "displayName") : b.name},
+                      {QStringLiteral("found"), b.row >= 0}};
+        if (b.row >= 0) e.insert(QStringLiteral("version"), resolution.versionOf(b));
+        if (b.conflict) e.insert(QStringLiteral("conflict"), true);
+        insertWhy(e, rows, resolution, b);
+        out.append(e);
+    }
+    return out;
 }
 
 const QHash<int, QByteArray>& roles()
@@ -412,6 +494,7 @@ const QHash<int, QByteArray>& roles()
         {M::PlanDownloadFellBackRole,        "planDownloadFellBack"},
         {M::CatalogIconSha256Role,           "catalogIconSha256"},
         {M::BlockedRole,                     "blocked"},
+        {M::BlockedByRole,                   "blockedBy"},
     };
     return names;
 }
@@ -666,13 +749,15 @@ void PackageModel::selectVersion(int row, int versionIndex)
     logos::installer::selectVersion(r, versionIndex);
     // What the picked version needs, for its action: another version's needs
     // were read as its. Its status and `blocked` stay the newest's.
+    const Resolution resolution(m_rows, m_installedByName, !m_statusIncludesDependencies);
+    const PlanState plan = planStateOf(m_rows, resolution, row);
     if (m_statusIncludesDependencies)
-        r.insert(QStringLiteral("dependenciesStatus"),
-                 toInt(planStateOf(m_rows, Resolution(m_rows, m_installedByName), row).dependencies));
+        r.insert(QStringLiteral("dependenciesStatus"), toInt(plan.dependencies));
+    r.insert(QStringLiteral("blockedBy"), blockedByOf(m_rows, resolution, plan));
     emit dataChanged(index(row), index(row),
                      {SelectedVersionIndexRole, VersionRole, HashRole, SizeRole, DateUpdatedRole,
                       OriginRepositoryUrlRole, OriginRepositoryNameRole, IsSourceAvailableRole,
-                      NotAvailableReasonRole, RowActionRole});
+                      NotAvailableReasonRole, RowActionRole, BlockedByRole});
 }
 
 void PackageModel::setSelected(int row, bool selected)
@@ -788,46 +873,14 @@ QVariantList PackageModel::packagesBroughtBy(int row, const QVariantMap& optiona
         return e;
     };
 
-    const Resolution resolution(m_rows, m_installedByName);
+    const Resolution resolution(m_rows, m_installedByName, !m_statusIncludesDependencies);
     for (const Brought& b : resolution.of(row, versions, optional)) {
         QVariantMap e = b.row >= 0 ? entryAt(b.row, b.version) : elsewhere(b.name);
         e.insert(QStringLiteral("optional"), b.optional);
         if (b.row == row) e.insert(QStringLiteral("subject"), true);
         if (b.picked) e.insert(QStringLiteral("picked"), true);
         if (b.conflict) e.insert(QStringLiteral("conflict"), true);
-        if (!b.cause.isEmpty()) {
-            // What keeps it from being planned, for the details to say.
-            e.insert(QStringLiteral("conflictCause"), b.cause);
-            const QVariantList versions = b.row >= 0
-                ? m_rows.at(b.row).value(QStringLiteral("availableVersions")).toList() : QVariantList{};
-            const QString chosen = resolution.versionOf(b);
-            QVariantList needs;
-            for (const Ask& a : b.asks) {
-                // Whether any release fits this range alone, and whether the
-                // version the plan would bring does.
-                const bool anyRelease = std::any_of(versions.cbegin(), versions.cend(), [&a](const QVariant& v) {
-                    return satisfiesAll(v.toMap().value(QStringLiteral("version")).toString(), {a.range});
-                });
-                needs.append(QVariantMap{{QStringLiteral("name"), a.name},
-                                         {QStringLiteral("displayName"), a.displayName},
-                                         {QStringLiteral("version"), a.version},
-                                         {QStringLiteral("range"), a.range},
-                                         {QStringLiteral("anyRelease"), anyRelease},
-                                         {QStringLiteral("chosen"),
-                                          !chosen.isEmpty() && satisfiesAll(chosen, {a.range})}});
-            }
-            e.insert(QStringLiteral("needs"), needs);
-            e.insert(QStringLiteral("newestVersion"),
-                     versions.isEmpty() ? QString()
-                                        : versions.first().toMap().value(QStringLiteral("version")).toString());
-            // The repository that was searched, by its name: another may
-            // have more, and the words mustn't speak for it.
-            if (b.row >= 0) {
-                const QVariantMap& from = m_rows.at(b.row);
-                const QString shown = str(from, "repositoryDisplayName");
-                e.insert(QStringLiteral("newestIn"), shown.isEmpty() ? str(from, "repositoryName") : shown);
-            }
-        }
+        if (!b.cause.isEmpty()) insertWhy(e, m_rows, resolution, b);
         if (!b.offeredBy.isEmpty()) {
             e.insert(QStringLiteral("offeredBy"), b.offeredBy);
             e.insert(QStringLiteral("selected"), b.selected);
@@ -908,17 +961,15 @@ QList<QVariantMap> PackageModel::buildRows() const
     // it; what its picked version needs is apart, for that version's action.
     QList<InstallStatus> statuses;
     QList<PlanState> newest, picked;
-    const Resolution resolution(rows, m_installedByName);
+    const Resolution resolution(rows, m_installedByName, !m_statusIncludesDependencies);
     for (int i = 0; i < rows.size(); ++i) {
         const QVariantMap& row = rows.at(i);
         const bool missing = !row.value(QStringLiteral("missingDependencies")).toStringList().isEmpty();
         InstallStatus status = statusIn(row, "ownInstallStatus");
         // Broken on disk or not: whether it can be repaired is its plan's.
-        const PlanState latest = m_statusIncludesDependencies ? planStateOf(rows, resolution, i, 0)
-                                                              : PlanState{};
+        const PlanState latest = planStateOf(rows, resolution, i, 0);
         const int pick = row.value(QStringLiteral("selectedVersionIndex")).toInt();
-        picked.append(m_statusIncludesDependencies && pick > 0 ? planStateOf(rows, resolution, i, pick)
-                                                               : latest);
+        picked.append(pick > 0 ? planStateOf(rows, resolution, i, pick) : latest);
         if (m_statusIncludesDependencies) {
             if (isInstalledRow(row) && missing) status = InstallStatus::NotInstalled;
             else if (status == InstallStatus::Installed && isInstalledRow(row)) status = latest.dependencies;
@@ -930,8 +981,10 @@ QList<QVariantMap> PackageModel::buildRows() const
         QVariantMap& row = rows[i];
         const bool missing = !row.value(QStringLiteral("missingDependencies")).toStringList().isEmpty();
         row.insert(QStringLiteral("installStatus"), toInt(statuses.at(i)));
-        row.insert(QStringLiteral("dependenciesStatus"), toInt(picked.at(i).dependencies));
+        row.insert(QStringLiteral("dependenciesStatus"),
+                   toInt(m_statusIncludesDependencies ? picked.at(i).dependencies : InstallStatus::Installed));
         row.insert(QStringLiteral("blocked"), newest.at(i).blocked);
+        row.insert(QStringLiteral("blockedBy"), blockedByOf(rows, resolution, picked.at(i)));
         row.insert(QStringLiteral("isInstalled"),
                    isInstalledRow(row) && !(m_statusIncludesDependencies && missing));
     }
