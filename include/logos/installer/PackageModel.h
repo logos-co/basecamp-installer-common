@@ -86,9 +86,14 @@ public:
         // Its newest release can't be planned: a package it needs conflicts,
         // or no repository has it. Like its status, the newest's, whatever
         // version is selected; the selected one's plan is packagesBroughtBy()
-        // and its action RowActionRole. Always false unless statuses include
-        // dependencies (setStatusIncludesDependencies()).
+        // and its action RowActionRole.
         BlockedRole,
+        // What keeps its selected version from being planned, planned
+        // without the details' picks: each {name, displayName, found,
+        // conflict, version} with its why (conflictCause, needs,
+        // newestVersion, newestIn), as packagesBroughtBy() gives them; empty
+        // when nothing does.
+        BlockedByRole,
     };
     Q_ENUM(Role)
 
@@ -119,7 +124,8 @@ public:
     // would bring (packagesBroughtBy()): the most urgent of DifferentHash,
     // DowngradeAvailable and UpgradeAvailable. With a dependency missing it
     // is not installed. Its action follows its status. Off: each row is only
-    // itself.
+    // itself, and a plan keeps a package on disk that fits what is asked of
+    // it, as Basecamp plans Package Manager's requests.
     void setStatusIncludesDependencies(bool on);
     bool statusIncludesDependencies() const { return m_statusIncludesDependencies; }
 

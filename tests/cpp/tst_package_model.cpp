@@ -1027,13 +1027,102 @@ TEST(an_upgrade_a_dependency_cant_meet_is_blocked) {
     CHECK(roleOf(model, "chat", "blocked", "repo1").toBool());
 }
 
+// Chat 0.4.0 needs Delivery Module 0.4.0 or newer, and the newest is 0.3.3;
+// Chat 0.3.0, on disk, is content with it.
+QVariantList chatNeedingANewerDelivery()
+{
+    return {withManifest(withOlderVersion(catalogRow("repo1", "chat", "0.4.0", "C4",
+                                                     {dep("delivery", ">=0.4.0")}), "0.3.0", "C3"),
+                         "dependencies", QVariantList{QVariantMap{{"name", "delivery"}, {"version", ">=0.3.0"}}}, 1),
+            catalogRow("repo1", "delivery", "0.3.3", "D33", {}, {}, "core"),
+            catalogRow("repo1", "notes", "1.0.0", "N1", {dep("ghost")}),
+            catalogRow("repo1", "maps", "1.0.0", "M1", {dep("delivery")})};
+}
+
+// Package Manager's list, each row only itself: what keeps a version from
+// being planned is worked out all the same, with why, for its pill and its
+// details (basecamp#595).
+TEST(a_plain_list_says_what_blocks_a_version) {
+    PackageModel model;
+    model.setCatalog(chatNeedingANewerDelivery());
+    model.setInstalled({installed("chat", "0.3.0", "C3"), installed("delivery", "0.3.3", "D33")});
+    CHECK(roleOf(model, "chat", "blocked", "repo1").toBool());
+    const QVariantList by = roleOf(model, "chat", "blockedBy", "repo1").toList();
+    CHECK_EQ(by.size(), 1);
+    const QVariantMap delivery = by.value(0).toMap();
+    CHECK_EQ(delivery.value("name").toString(), QStringLiteral("delivery"));
+    CHECK(delivery.value("found").toBool());
+    CHECK(delivery.value("conflict").toBool());
+    CHECK_EQ(delivery.value("conflictCause").toString(), QStringLiteral("missing"));
+    CHECK_EQ(delivery.value("newestVersion").toString(), QStringLiteral("0.3.3"));
+    const QVariantMap need = delivery.value("needs").toList().value(0).toMap();
+    CHECK_EQ(need.value("name").toString(), QStringLiteral("chat"));
+    CHECK_EQ(need.value("version").toString(), QStringLiteral("0.4.0"));
+    CHECK_EQ(need.value("range").toString(), QStringLiteral(">=0.4.0"));
+    CHECK(!need.value("anyRelease").toBool());
+    // What no repository has.
+    const QVariantMap ghost = roleOf(model, "notes", "blockedBy", "repo1").toList().value(0).toMap();
+    CHECK_EQ(ghost.value("name").toString(), QStringLiteral("ghost"));
+    CHECK(!ghost.value("found").toBool());
+    CHECK_EQ(ghost.value("conflictCause").toString(), QStringLiteral("absent"));
+    CHECK(!roleOf(model, "maps", "blocked", "repo1").toBool());
+    CHECK(roleOf(model, "maps", "blockedBy", "repo1").toList().isEmpty());
+}
+
+// Package Manager's plans keep a package on disk that fits what is asked of
+// it, as Basecamp resolves its requests: Delivery 0.3.3 stays, so what 0.4.0
+// would need blocks nothing. App Manager installs the newest, and 0.4.0
+// needs a libp2p no release has. It said "Can't upgrade" to an upgrade
+// Basecamp would make.
+TEST(a_plain_list_keeps_an_installed_package_that_fits) {
+    const QVariantList catalog{
+        withOlderVersion(catalogRow("repo1", "maps", "1.1.0", "M11", {dep("delivery", ">=0.3.0")}),
+                         "1.0.0", "M10"),
+        withOlderVersion(catalogRow("repo1", "delivery", "0.4.0", "D40", {dep("libp2p", ">=0.2.0")},
+                                    {}, "core"), "0.3.3", "D33"),
+        catalogRow("repo1", "libp2p", "0.1.0", "L01", {}, {}, "core")};
+    PackageModel packages;
+    packages.setCatalog(catalog);
+    packages.setInstalled({installed("maps", "1.0.0", "M10"), installed("delivery", "0.3.3", "D33")});
+    CHECK(roleOf(packages, "maps", "blockedBy", "repo1").toList().isEmpty());
+    CHECK(!roleOf(packages, "maps", "blocked", "repo1").toBool());
+    Apps apps;
+    apps.setCatalog(catalog);
+    apps.setInstalled({installed("maps", "1.0.0", "M10"), installed("delivery", "0.3.3", "D33")});
+    CHECK(roleOf(apps, "maps", "blocked", "repo1").toBool());
+    // One on disk that doesn't fit is planned from the catalogue.
+    packages.setInstalled({installed("maps", "1.0.0", "M10"), installed("delivery", "0.2.0", "D20")});
+    const QVariantList by = roleOf(packages, "maps", "blockedBy", "repo1").toList();
+    CHECK_EQ(by.size(), 1);
+    CHECK_EQ(by.value(0).toMap().value("name").toString(), QStringLiteral("libp2p"));
+}
+
+// What blocks a row is its picked version's, said at once; `blocked` stays
+// the newest's.
+TEST(picking_a_version_that_can_be_planned_unblocks_it) {
+    PackageModel model;
+    model.setCatalog(chatNeedingANewerDelivery());
+    model.setInstalled({installed("delivery", "0.3.3", "D33")});
+    Recorder rec(model);
+    const int chat = model.rowOf("chat", "repo1");
+    model.selectVersion(chat, 1);
+    CHECK(roleOf(model, "chat", "blockedBy", "repo1").toList().isEmpty());
+    CHECK(roleOf(model, "chat", "blocked", "repo1").toBool());
+    CHECK(!rec.changedRoles.isEmpty() && rec.changedRoles.last().contains(PackageModel::BlockedByRole));
+    // A refresh keeps the pick, and so its plan.
+    model.setCatalog(chatNeedingANewerDelivery());
+    CHECK(roleOf(model, "chat", "blockedBy", "repo1").toList().isEmpty());
+    model.selectVersion(chat, 0);
+    CHECK_EQ(roleOf(model, "chat", "blockedBy", "repo1").toList().size(), 1);
+}
+
 // A catalog as large as the official one, every row's plan worked out on
 // each refresh: well within a frame budget. Each refresh took about half a
 // second there once every row was planned, parsing the same versions and
 // ranges again for each; App Manager refreshes on every read of what is
 // installed. The limit is generous: it is there to catch that, not to time.
-TEST(a_large_catalog_refreshes_quickly) {
-    Apps model;
+qint64 msToRefreshALargeCatalog(PackageModel& model)
+{
     QVariantList catalog;
     for (int m = 0; m < 20; ++m) {
         QVariantMap row = catalogRow("repo1", QStringLiteral("mod_%1").arg(m), "1.4.0", QStringLiteral("M%1_4").arg(m),
@@ -1058,8 +1147,17 @@ TEST(a_large_catalog_refreshes_quickly) {
     QElapsedTimer timer;
     timer.start();
     for (int i = 0; i < 10; ++i) model.setCatalog(catalog);
-    CHECK_EQ(model.rowCount(), 100);
-    CHECK(timer.elapsed() < 2000);
+    return timer.elapsed();
+}
+
+TEST(a_large_catalog_refreshes_quickly) {
+    Apps apps;
+    CHECK(msToRefreshALargeCatalog(apps) < 2000);
+    CHECK_EQ(apps.rowCount(), 100);
+    // Package Manager's list plans every row too, for what blocks it.
+    PackageModel packages;
+    CHECK(msToRefreshALargeCatalog(packages) < 2000);
+    CHECK_EQ(packages.rowCount(), 100);
 }
 
 // The old dialog's pickers left out what the download source can't serve.

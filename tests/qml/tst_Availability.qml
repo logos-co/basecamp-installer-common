@@ -108,6 +108,27 @@ TestCase {
         compare(Availability.conflictText({ name: "fine" }), "")
     }
 
+    // The details' notice: every blocker's why, a line each (basecamp#595).
+    function test_what_blocks_a_plan_a_line_each() {
+        compare(Availability.blockedText([]), "")
+        compare(Availability.blockedText(undefined), "")
+        compare(Availability.blockedText([
+            { displayName: "Delivery Module", conflictCause: "missing", newestVersion: "0.3.3",
+              newestIn: "Logos", needs: [need("Chat", "0.4.0", ">=0.4.0", false, false)] },
+            { name: "ghost", conflictCause: "absent", needs: [need("Chat", "0.4.0", "", false, false)] }
+        ]), "Chat 0.4.0 needs Delivery Module 0.4.0 or newer. The newest in Logos is 0.3.3.\n"
+            + "Chat 0.4.0 needs ghost, which none of your repositories has.")
+        // One with nothing more to say is still named; none: the general line.
+        compare(Availability.blockedText([
+            { displayName: "Delivery Module", conflictCause: "missing", newestIn: "Logos",
+              needs: [need("Chat", "0.4.0", ">=0.4.0", false, false)] },
+            { displayName: "Wallet Module", conflict: true }
+        ]), "Chat 0.4.0 needs Delivery Module 0.4.0 or newer. Logos has no release of it.\n"
+            + "Wallet Module couldn't be resolved.")
+        compare(Availability.blockedText([{ name: "a", conflict: true }, { name: "b", found: false }]),
+                "Some required packages could not be resolved. Adjust versions or check your repositories.")
+    }
+
     function test_ranges_in_words() {
         compare(Availability.rangeWords(">=0.4.0"), "0.4.0 or newer")
         compare(Availability.rangeWords(">0.4.0"), "newer than 0.4.0")
