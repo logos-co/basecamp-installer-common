@@ -19,7 +19,7 @@ LogosKeys logosKeys()
     return {{QStringLiteral(
                 "did:jwk:eyJjcnYiOiJFZDI1NTE5Iiwia3R5IjoiT0tQIiwieCI6IlNkOWV4ZHZnN0lmSGJrMXo4"
                 "aHpHdGJmYm4wTVk0REtLVzVaTThNV3NTUkUifQ")},
-            // Leaked: the key before it.
+            // Revoked: the key before it.
             {QStringLiteral(
                 "did:jwk:eyJjcnYiOiJFZDI1NTE5Iiwia3R5IjoiT0tQIiwieCI6IlpUdEIzaU9FYVZDWFVLUWw0"
                 "Sm9sR3V1MkhMb19iOUhSQ2V2RjRINm81aUkifQ")}};

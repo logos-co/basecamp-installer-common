@@ -526,17 +526,17 @@ TEST(theShippedLogosKeysAreSound)
         CHECK(!keys.dids.contains(did));
 }
 
-// The key Logos used first leaked. A keyring still holding it stands for
+// The key Logos used first is revoked. A keyring still holding it stands for
 // Logos's new key, and nothing it signed installs.
-TEST(theLeakedLogosKeyIsRevoked)
+TEST(theOldLogosKeyIsRevoked)
 {
-    const QString leaked = didOfJwk(
+    const QString revoked = didOfJwk(
         "{\"crv\":\"Ed25519\",\"kty\":\"OKP\",\"x\":\"ZTtB3iOEaVCXUKQl4JolGuu2HLo_b9HRCevF4H6o5iI\"}");
-    CHECK(logosKeys().revoked.contains(leaked));
-    const QVariantList holdsLeaked{QVariantMap{{QStringLiteral("name"), logosKeyName()},
-                                               {QStringLiteral("did"), leaked}}};
-    CHECK_EQ(trustedDids(holdsLeaked), QStringList{logosDid()});
-    const QVariantMap s = summary({{QStringLiteral("app"), {}, Status::Trusted, leaked}}, holdsLeaked,
+    CHECK(logosKeys().revoked.contains(revoked));
+    const QVariantList holdsRevoked{QVariantMap{{QStringLiteral("name"), logosKeyName()},
+                                                {QStringLiteral("did"), revoked}}};
+    CHECK_EQ(trustedDids(holdsRevoked), QStringList{logosDid()});
+    const QVariantMap s = summary({{QStringLiteral("app"), {}, Status::Trusted, revoked}}, holdsRevoked,
                                   QStringLiteral("app"));
     CHECK_EQ(s.value(QStringLiteral("blocked")).toBool(), true);
 }
