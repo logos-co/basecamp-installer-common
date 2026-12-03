@@ -85,12 +85,12 @@ TEST(theLogosKeyIsAnEd25519PublicKey)
 // starts with the same 22 characters, and its last few can be chosen.
 TEST(aKeyIsShownByItsOwnFingerprint)
 {
-    CHECK_EQ(fingerprint(logosDid()), QStringLiteral("4BBC C11D CB35 F9FD"));
+    CHECK_EQ(fingerprint(logosDid()), QStringLiteral("2FCE 95FB 2916 3C9F"));
     CHECK_EQ(fingerprint(kOtherDid), QStringLiteral("AE21 6C2E F524 7A37"));
     // The other key, with a member added so the DID ends like Logos's.
     const QString lookalike = didOfJwk(
         "{\"crv\":\"Ed25519\",\"kty\":\"OKP\",\"x\":\"AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA\","
-        "\"y\":\"Ao5iI\"}");
+        "\"y\":\"AsSRE\"}");
     CHECK_EQ(lookalike.right(8), logosDid().right(8));
     CHECK_EQ(fingerprint(lookalike), QString());
 }
@@ -99,7 +99,7 @@ TEST(aKeyIsShownByItsOwnFingerprint)
 // of a key names no signer Basecamp will vouch for.
 TEST(anotherSpellingOfAKeyIsNotThatKey)
 {
-    const QByteArray x = "ZTtB3iOEaVCXUKQl4JolGuu2HLo_b9HRCevF4H6o5iI";   // Logos's key
+    const QByteArray x = "Sd9exdvg7IfHbk1z8hzGtbfbn0MY4DKKW5ZM8MWsSRE";   // Logos's key
     const QStringList spellings{
         didOfJwk("{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"" + x + "\"}"),
         didOfJwk("{\"crv\":\"Ed25519\",\"kty\":\"OKP\",\"x\":\"" + x + "\",\"y\":\"1\"}"),
@@ -526,6 +526,21 @@ TEST(theShippedLogosKeysAreSound)
         CHECK(!keys.dids.contains(did));
 }
 
+// The key Logos used first leaked. A keyring still holding it stands for
+// Logos's new key, and nothing it signed installs.
+TEST(theLeakedLogosKeyIsRevoked)
+{
+    const QString leaked = didOfJwk(
+        "{\"crv\":\"Ed25519\",\"kty\":\"OKP\",\"x\":\"ZTtB3iOEaVCXUKQl4JolGuu2HLo_b9HRCevF4H6o5iI\"}");
+    CHECK(logosKeys().revoked.contains(leaked));
+    const QVariantList holdsLeaked{QVariantMap{{QStringLiteral("name"), logosKeyName()},
+                                               {QStringLiteral("did"), leaked}}};
+    CHECK_EQ(trustedDids(holdsLeaked), QStringList{logosDid()});
+    const QVariantMap s = summary({{QStringLiteral("app"), {}, Status::Trusted, leaked}}, holdsLeaked,
+                                  QStringLiteral("app"));
+    CHECK_EQ(s.value(QStringLiteral("blocked")).toBool(), true);
+}
+
 // Logos's name is taken even when Logos has no key left to sign with:
 // with every key revoked, any key used to be able to take it.
 TEST(logosNameIsTakenEvenWithNoKey)
@@ -680,7 +695,7 @@ TEST(theTrustedDidsComeFromTheKeyring)
                                       {QStringLiteral("did"), logosDid()}},
                           QVariantMap{{QStringLiteral("name"), QStringLiteral("again")},
                                       {QStringLiteral("did"), logosDid()}},
-                          QVariantMap{{QStringLiteral("name"), QStringLiteral("empty")}}}), QStringList{logosDid()});
+                          QVariantMap{{QStringLiteral("name"), QStringLiteral("empty")}}}), logosKeys().dids);
 }
 
 CHECK_MAIN()
