@@ -526,6 +526,21 @@ TEST(theShippedLogosKeysAreSound)
         CHECK(!keys.dids.contains(did));
 }
 
+// The key Logos used first leaked. A keyring still holding it stands for
+// Logos's new key, and nothing it signed installs.
+TEST(theLeakedLogosKeyIsRevoked)
+{
+    const QString leaked = didOfJwk(
+        "{\"crv\":\"Ed25519\",\"kty\":\"OKP\",\"x\":\"ZTtB3iOEaVCXUKQl4JolGuu2HLo_b9HRCevF4H6o5iI\"}");
+    CHECK(logosKeys().revoked.contains(leaked));
+    const QVariantList holdsLeaked{QVariantMap{{QStringLiteral("name"), logosKeyName()},
+                                               {QStringLiteral("did"), leaked}}};
+    CHECK_EQ(trustedDids(holdsLeaked), QStringList{logosDid()});
+    const QVariantMap s = summary({{QStringLiteral("app"), {}, Status::Trusted, leaked}}, holdsLeaked,
+                                  QStringLiteral("app"));
+    CHECK_EQ(s.value(QStringLiteral("blocked")).toBool(), true);
+}
+
 // Logos's name is taken even when Logos has no key left to sign with:
 // with every key revoked, any key used to be able to take it.
 TEST(logosNameIsTakenEvenWithNoKey)
