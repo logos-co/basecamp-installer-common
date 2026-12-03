@@ -17,6 +17,10 @@ LogosKeys logosKeys()
 {
     // The "Official Logos signing key" of logos-modules-release's README.
     return {{QStringLiteral(
+                "did:jwk:eyJjcnYiOiJFZDI1NTE5Iiwia3R5IjoiT0tQIiwieCI6IlNkOWV4ZHZnN0lmSGJrMXo4"
+                "aHpHdGJmYm4wTVk0REtLVzVaTThNV3NTUkUifQ"),
+             // The key before it, for the packages it signed.
+             QStringLiteral(
                 "did:jwk:eyJjcnYiOiJFZDI1NTE5Iiwia3R5IjoiT0tQIiwieCI6IlpUdEIzaU9FYVZDWFVLUWw0"
                 "Sm9sR3V1MkhMb19iOUhSQ2V2RjRINm81aUkifQ")},
             {}};
