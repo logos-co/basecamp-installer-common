@@ -203,8 +203,8 @@ TEST(an_overtaken_load_is_dropped) {
     client.refresh();
     client.refresh();
     modules.flush();
-    CHECK_EQ(count(modules.calls, "listRepositories"), 2);
-    CHECK_EQ(count(modules.calls, "getCatalog"), 1);
+    CHECK_EQ(count(modules.calls, "getCatalog"), 2);
+    CHECK_EQ(count(modules.calls, "listRepositories"), 1);
     CHECK_EQ(loaded, 1);
 }
 
