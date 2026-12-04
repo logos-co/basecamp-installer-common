@@ -105,7 +105,7 @@ TEST(a_load_starts_the_downloader_then_reads_everything_in_order) {
     client.load();
 
     CHECK_EQ(modules.calls.value(0), QStringLiteral("start"));
-    const QStringList chain{"listRepositories", "getCatalog", "getInstalledPackages", "getValidVariants"};
+    const QStringList chain{"getCatalog", "listRepositories", "getInstalledPackages", "getValidVariants"};
     QStringList seen;
     for (const QString& c : modules.calls) if (chain.contains(c)) seen << c;
     CHECK_EQ(seen, chain);
@@ -195,8 +195,8 @@ TEST(an_overtaken_load_is_dropped) {
     client.refresh();
     client.refresh();
     modules.flush();
-    CHECK_EQ(count(modules.calls, "listRepositories"), 2);
-    CHECK_EQ(count(modules.calls, "getCatalog"), 1);
+    CHECK_EQ(count(modules.calls, "getCatalog"), 2);
+    CHECK_EQ(count(modules.calls, "listRepositories"), 1);
     CHECK_EQ(loaded, 1);
 }
 

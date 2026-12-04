@@ -13,7 +13,7 @@ namespace logos::installer {
 class PackageModel;
 class PackageModules;
 
-// Keeps a PackageModel filled: the repositories, the catalog, the installed
+// Keeps a PackageModel filled: the catalog, the repositories, the installed
 // packages and this host's variants, and the downloader's download source and
 // storage state. A load answers in that order, and an answer that a newer
 // load overtook is dropped. A load with a read that failed changes nothing
