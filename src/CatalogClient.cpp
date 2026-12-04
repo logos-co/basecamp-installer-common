@@ -111,12 +111,27 @@ void CatalogClient::reload()
         emit self->loadFailed();
     };
 
-    m_modules->listRepositories([self, current, failed](const QVariantList& repositories, bool read) {
-        if (!current()) return;
-        if (!read) return failed("the repositories");
-        self->m_modules->getCatalog([self, current, failed, repositories](const QVariantList& catalog, bool read) {
-            if (!current()) return;
-            if (!read) return failed("the catalog");
+    // The catalog first: getCatalog fetches the index of a repository the
+    // user just added or enabled, and only then does listRepositories know
+    // where that index came from.
+    m_modules->getCatalog([self, current, failed](const QVariantList& catalog, bool read) {
+        if (!current()) {
+            return;
+        }
+
+        if (!read) {
+            return failed("the catalog");
+        }
+
+        self->m_modules->listRepositories([self, current, failed, catalog](const QVariantList& repositories, bool read) {
+            if (!current()) {
+                return;
+            }
+
+            if (!read) {
+                return failed("the repositories");
+            }
+
             // Read after the catalog, which teaches them; one that fails keeps the last.
             self->m_modules->getLogosNames([self, current, failed, repositories, catalog](const QStringList& names,
                                                                                        bool namesRead) {

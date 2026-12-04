@@ -112,7 +112,7 @@ TEST(a_load_starts_the_downloader_then_reads_everything_in_order) {
     client.load();
 
     CHECK_EQ(modules.calls.value(0), QStringLiteral("start"));
-    const QStringList chain{"listRepositories", "getCatalog", "getLogosNames", "getInstalledPackages",
+    const QStringList chain{"getCatalog", "listRepositories", "getLogosNames", "getInstalledPackages",
                             "getValidVariants"};
     QStringList seen;
     for (const QString& c : modules.calls) if (chain.contains(c)) seen << c;
