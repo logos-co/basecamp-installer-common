@@ -1,0 +1,48 @@
+# BasecampInstallerCommonConfig.cmake — Installed CMake package config for
+# `BasecampInstaller::core` (Qt-free) and optional `BasecampInstaller::qt` (Host-Shell Qt6).
+include(CMakeFindDependencyMacro)
+find_dependency(LogosSdk)
+find_dependency(LogosViewModule)
+
+get_filename_component(_bic_prefix "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+set(BASECAMP_INSTALLER_COMMON_QML_DIR "${_bic_prefix}/share/basecamp-installer-common/qml")
+set(_bic_icu_static "@BASECAMP_ICU_IS_STATIC@")
+set(_bic_icu_static_dir "@BASECAMP_ICU_STATIC_DIR@")
+
+if(_bic_icu_static)
+    set(_bic_icu_libs
+        "${_bic_icu_static_dir}/lib/libicui18n.a"
+        "${_bic_icu_static_dir}/lib/libicuuc.a"
+        "${_bic_icu_static_dir}/lib/libicudata.a"
+    )
+    set(_bic_icu_inc "${_bic_icu_static_dir}/include")
+else()
+    find_dependency(ICU COMPONENTS uc i18n)
+    set(_bic_icu_libs ICU::i18n ICU::uc)
+    set(_bic_icu_inc "")
+endif()
+
+if(NOT TARGET BasecampInstaller::core)
+    add_library(BasecampInstaller::core STATIC IMPORTED)
+    set_target_properties(BasecampInstaller::core PROPERTIES
+        IMPORTED_LOCATION "${_bic_prefix}/lib/libbasecamp_installer_core.a"
+        INTERFACE_INCLUDE_DIRECTORIES "${_bic_prefix}/include;${_bic_icu_inc}"
+        INTERFACE_LINK_LIBRARIES "LogosSdk::sdk;LogosViewModule::view_cbor;${_bic_icu_libs}"
+    )
+endif()
+
+if(EXISTS "${_bic_prefix}/lib/libbasecamp_installer_qt.a" AND NOT TARGET BasecampInstaller::qt)
+    find_dependency(Qt6 COMPONENTS Core Qml)
+    add_library(BasecampInstaller::qt STATIC IMPORTED)
+    set_target_properties(BasecampInstaller::qt PROPERTIES
+        IMPORTED_LOCATION "${_bic_prefix}/lib/libbasecamp_installer_qt.a"
+        INTERFACE_INCLUDE_DIRECTORIES "${_bic_prefix}/include"
+        INTERFACE_LINK_LIBRARIES "BasecampInstaller::core;Qt6::Core;Qt6::Qml"
+    )
+endif()
+
+unset(_bic_prefix)
+unset(_bic_icu_static)
+unset(_bic_icu_static_dir)
+unset(_bic_icu_libs)
+unset(_bic_icu_inc)

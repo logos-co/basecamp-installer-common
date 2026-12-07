@@ -1,43 +1,182 @@
-cmake_minimum_required(VERSION 3.16)
-project(BasecampInstallerCommon LANGUAGES CXX)
+cmake_minimum_required(VERSION 3.20)
+project(BasecampInstallerCommon VERSION 2.0.0 LANGUAGES C CXX)
 
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_AUTOMOC ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
-# Where logos-package's headers are (<logos/semver.hpp>).
-set(LOGOS_PACKAGE_INCLUDE_DIR "" CACHE PATH "logos-package headers")
+option(BASECAMP_INSTALLER_BUILD_QT "Build basecamp_installer_qt Host-Shell Qt6/QML target" ON)
+option(BASECAMP_INSTALLER_BUILD_TESTS "Build unit tests" ON)
+set(BASECAMP_ICU_STATIC_DIR "" CACHE PATH "Optional prefix containing static-PIC libicu{i18n,uc,data}.a")
 
-find_package(Qt6 REQUIRED COMPONENTS Core Network Qml)
-# The trust sources' lookalike checks: ICU's spoof checker.
-find_package(ICU REQUIRED COMPONENTS uc i18n)
+find_package(LogosSdk REQUIRED)
+find_package(LogosViewModule REQUIRED)
 
-include(cmake/BasecampInstallerCommon.cmake)
+if(BASECAMP_ICU_STATIC_DIR)
+    set(_icu_inc "${BASECAMP_ICU_STATIC_DIR}/include")
+    set(_icu_i18n "${BASECAMP_ICU_STATIC_DIR}/lib/libicui18n.a")
+    set(_icu_uc "${BASECAMP_ICU_STATIC_DIR}/lib/libicuuc.a")
+    set(_icu_data "${BASECAMP_ICU_STATIC_DIR}/lib/libicudata.a")
+    foreach(_f "${_icu_i18n}" "${_icu_uc}" "${_icu_data}")
+        if(NOT EXISTS "${_f}")
+            message(FATAL_ERROR "BASECAMP_ICU_STATIC_DIR missing required static archive: ${_f}")
+        endif()
+    endforeach()
+    set(_icu_link_libs "${_icu_i18n}" "${_icu_uc}" "${_icu_data}")
+    set(_icu_include_dirs "${_icu_inc}")
+    set(BASECAMP_ICU_IS_STATIC TRUE)
+else()
+    find_package(ICU REQUIRED COMPONENTS uc i18n)
+    set(_icu_link_libs ICU::i18n ICU::uc)
+    set(_icu_include_dirs "")
+    set(BASECAMP_ICU_IS_STATIC FALSE)
+endif()
 
-add_library(basecamp_installer_common STATIC
-    ${BASECAMP_INSTALLER_COMMON_SOURCES} ${BASECAMP_INSTALLER_COMMON_TRUST_SOURCES}
-    ${BASECAMP_INSTALLER_COMMON_PACKAGE_TRUST_SOURCES})
-target_include_directories(basecamp_installer_common
-    PUBLIC ${BASECAMP_INSTALLER_COMMON_INCLUDE_DIRS}
-    PRIVATE ${LOGOS_PACKAGE_INCLUDE_DIR})
-target_link_libraries(basecamp_installer_common PUBLIC Qt6::Core Qt6::Network ICU::i18n ICU::uc)
-target_compile_options(basecamp_installer_common PRIVATE -Wall -Wextra -Werror)
+# ── 1. basecamp_installer_core (100% Qt-free C++20) ─────────────────────────
+add_library(basecamp_installer_core STATIC
+    third_party/blake3/blake3.c
+    third_party/blake3/blake3_dispatch.c
+    third_party/blake3/blake3_portable.c
+    src/core/Approval.cpp
+    src/core/Availability.cpp
+    src/core/Blake3.cpp
+    src/core/InstallProgress.cpp
+    src/core/Installer.cpp
+    src/core/PackageFilter.cpp
+    src/core/PackageRows.cpp
+    src/core/PackageTrust.cpp
+    src/core/RepositoryLabels.cpp
+    src/core/RowState.cpp
+    src/core/Semver.cpp
+    src/core/Trust.cpp
+    src/core/Types.cpp
+)
+add_library(BasecampInstaller::core ALIAS basecamp_installer_core)
 
-enable_testing()
-foreach(t availability row_state package_rows repository_labels types
-        install_progress package_model package_filter paging_proxy
-        catalog_client icon_fetcher online_watch
-        approval installer intent_consent package_trust)
-    add_executable(tst_${t} tests/cpp/tst_${t}.cpp)
-    target_link_libraries(tst_${t} PRIVATE basecamp_installer_common Qt6::Qml)
-    target_compile_definitions(tst_${t} PRIVATE
-        INSTALLER_QML_DIR="${CMAKE_CURRENT_SOURCE_DIR}/qml/Installer")
-    add_test(NAME ${t} COMMAND tst_${t})
-endforeach()
-# The trust sources on their own, as Basecamp builds them: nothing else of the
-# library, only Qt Core and ICU.
-add_executable(tst_trust tests/cpp/tst_trust.cpp ${BASECAMP_INSTALLER_COMMON_TRUST_SOURCES})
-target_include_directories(tst_trust PRIVATE ${BASECAMP_INSTALLER_COMMON_INCLUDE_DIRS})
-target_link_libraries(tst_trust PRIVATE Qt6::Core ICU::i18n ICU::uc)
-target_compile_options(tst_trust PRIVATE -Wall -Wextra -Werror)
-add_test(NAME trust COMMAND tst_trust)
+set_target_properties(basecamp_installer_core PROPERTIES
+    CXX_VISIBILITY_PRESET hidden
+    C_VISIBILITY_PRESET hidden
+    VISIBILITY_INLINES_HIDDEN ON
+)
+
+target_compile_definitions(basecamp_installer_core PRIVATE
+    BLAKE3_NO_SSE2=1
+    BLAKE3_NO_SSE41=1
+    BLAKE3_NO_AVX2=1
+    BLAKE3_NO_AVX512=1
+    BLAKE3_USE_NEON=0
+    BLAKE3_API=
+    BLAKE3_PRIVATE=
+)
+
+target_include_directories(basecamp_installer_core
+    PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<INSTALL_INTERFACE:include>
+    PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/blake3
+)
+if(_icu_include_dirs)
+    target_include_directories(basecamp_installer_core SYSTEM PUBLIC ${_icu_include_dirs})
+endif()
+
+target_link_libraries(basecamp_installer_core
+    PUBLIC
+        LogosSdk::sdk
+        LogosViewModule::view_cbor
+        ${_icu_link_libs}
+)
+
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_options(basecamp_installer_core PRIVATE
+        $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic -Werror>
+    )
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(basecamp_installer_core PRIVATE
+            $<$<COMPILE_LANGUAGE:CXX>:-fno-gnu-unique>
+        )
+    endif()
+endif()
+
+# ── 2. basecamp_installer_qt (Host-Shell Qt6/QML layer) ─────────────────────
+if(BASECAMP_INSTALLER_BUILD_QT)
+    find_package(Qt6 REQUIRED COMPONENTS Core Qml)
+
+    add_library(basecamp_installer_qt STATIC
+        include/logos/installer/qt/IntentConsentPresenter.h
+        include/logos/installer/qt/PagingProxy.h
+        src/qt/IntentConsentPresenter.cpp
+        src/qt/PagingProxy.cpp
+    )
+    add_library(BasecampInstaller::qt ALIAS basecamp_installer_qt)
+    set_target_properties(basecamp_installer_qt PROPERTIES AUTOMOC ON)
+    target_include_directories(basecamp_installer_qt
+        PUBLIC
+            $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+            $<INSTALL_INTERFACE:include>
+    )
+    target_link_libraries(basecamp_installer_qt
+        PUBLIC
+            basecamp_installer_core
+            Qt6::Core
+            Qt6::Qml
+    )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(basecamp_installer_qt PRIVATE -Wall -Wextra -Werror)
+    endif()
+endif()
+
+# ── 3. Installation & CMake package export ──────────────────────────────────
+include(GNUInstallDirs)
+include(CMakePackageConfigHelpers)
+
+install(TARGETS basecamp_installer_core
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+)
+if(BASECAMP_INSTALLER_BUILD_QT)
+    install(TARGETS basecamp_installer_qt
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    )
+endif()
+
+install(DIRECTORY include/logos DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(DIRECTORY qml/Installer DESTINATION ${CMAKE_INSTALL_DATADIR}/basecamp-installer-common/qml)
+install(FILES cmake/BasecampInstallerCommon.cmake
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/basecamp-installer-common/cmake)
+install(FILES LICENSE-APACHE-v2 LICENSE-MIT
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/basecamp-installer-common)
+
+configure_file(
+    cmake/BasecampInstallerCommonConfig.cmake.in
+    "${CMAKE_CURRENT_BINARY_DIR}/BasecampInstallerCommonConfig.cmake"
+    @ONLY
+)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/BasecampInstallerCommonConfig.cmake"
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/BasecampInstallerCommon
+)
+
+# ── 4. Unit tests ───────────────────────────────────────────────────────────
+if(BASECAMP_INSTALLER_BUILD_TESTS)
+    enable_testing()
+
+    add_executable(tst_installer_core tests/cpp/tst_installer_core.cpp)
+    set_target_properties(tst_installer_core PROPERTIES
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+    )
+    target_link_libraries(tst_installer_core PRIVATE basecamp_installer_core)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(tst_installer_core PRIVATE -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
+    endif()
+    add_test(NAME installer_core COMMAND tst_installer_core)
+
+    if(BASECAMP_INSTALLER_BUILD_QT)
+        add_executable(tst_installer_qt tests/cpp/tst_installer_qt.cpp)
+        target_link_libraries(tst_installer_qt PRIVATE basecamp_installer_qt)
+        if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            target_compile_options(tst_installer_qt PRIVATE -Wall -Wextra -Werror)
+        endif()
+        add_test(NAME installer_qt COMMAND tst_installer_qt)
+    endif()
+endif()
