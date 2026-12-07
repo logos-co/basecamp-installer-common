@@ -112,8 +112,8 @@ void CatalogClient::reload()
     };
 
     // The catalog first: getCatalog fetches the index of a repository the
-    // user just added or enabled, and only then does listRepositories know
-    // where that index came from.
+    // user just added or enabled. listRepositories knows where that index
+    // came from only after that.
     m_modules->getCatalog([self, current, failed](const QVariantList& catalog, bool read) {
         if (!current()) {
             return;
