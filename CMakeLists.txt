@@ -41,3 +41,8 @@ target_include_directories(tst_trust PRIVATE ${BASECAMP_INSTALLER_COMMON_INCLUDE
 target_link_libraries(tst_trust PRIVATE Qt6::Core ICU::i18n ICU::uc)
 target_compile_options(tst_trust PRIVATE -Wall -Wextra -Werror)
 add_test(NAME trust COMMAND tst_trust)
+add_executable(tst_logos_names tests/cpp/tst_logos_names.cpp ${BASECAMP_INSTALLER_COMMON_TRUST_SOURCES})
+target_include_directories(tst_logos_names PRIVATE ${BASECAMP_INSTALLER_COMMON_INCLUDE_DIRS})
+target_link_libraries(tst_logos_names PRIVATE Qt6::Core ICU::i18n ICU::uc)
+target_compile_options(tst_logos_names PRIVATE -Wall -Wextra -Werror)
+add_test(NAME logos_names COMMAND tst_logos_names)

@@ -17,7 +17,7 @@ What Logos' two installer apps, App Manager and Package Manager, share with each
 | `InstallProgress.h` | the installs in flight: each package's stage and download, and the whole install an app started |
 | `PackageFilter.h` | search (name, display name, description), type, category, installed (on disk), unavailable, repository and local filters; sections in order, sorting within them; the category and type lists |
 | `PagingProxy.h` | one page of a long list |
-| `CatalogClient.h` | keeps the list filled from the package modules: load, reload, refresh on their events; repositories, download source, storage state |
+| `CatalogClient.h` | keeps the list filled from the package modules: load, reload, refresh on their events; repositories, download source, storage state, and the names only Logos publishes under as package_downloader holds them (`logosNames()`) |
 | `PackageModules.h` | the package modules as the backend reaches them; the library makes no module calls of its own |
 | `IconFetcher.h` | the catalog's icons, fetched over HTTP(S), checked (PNG, size, the catalog's sha256), kept by hash, and given to the view as `data:` URLs |
 | `OnlineWatch.h` | whether this host is online, for the download notice |
@@ -27,7 +27,8 @@ What Logos' two installer apps, App Manager and Package Manager, share with each
 | `InstallModules.h` | the package-module calls installing makes, as the backend reaches them |
 | `Approval.h` | holding an install to the approval: the plan or file, nothing outside it, nothing missing, same signer, same release |
 | `Trust.h` | who signed a package and whether the person trusts them, the one judge Basecamp's install dialogs and the apps share (namespace `logos::trust`): Logos's keys, a catalogue release, an installed copy or a local file judged, and what a dialog shows (`summary()`). Needs ICU (below) |
-| `PackageTrust.h` | `Trust.h`'s verdict, by name, of each package `PackageModel::packagesBroughtBy()` lists: the release picked for what installs, the copy on disk for what stays (`trustOfBrought()`) |
+| `LogosNames.h` | the names only Logos may publish under: each package Logos's catalogue holds and each app's `<name>_backend`, which package_downloader reads from that catalogue and keeps (`PackageModules::getLogosNames()`), and what a package under one not signed by Logos is judged (`underLogosNames()`). None are held until it has read them. A Basecamp that holds the names (every build Logos publishes; one its developer built only with `LOGOS_RESERVE_CATALOG_NAMES=1`; none in standalone mode) says so to the processes it starts with `BASECAMP_RESERVES_LOGOS_NAMES=1` (`setHostReservesLogosNames()`, `hostReservesLogosNames()`). Part of the trust sources |
+| `PackageTrust.h` | `Trust.h`'s verdict, by name, of each package `PackageModel::packagesBroughtBy()` lists: the release picked for what installs, the copy on disk for what stays, and Logos's names where Basecamp holds them (`trustOfBrought()`) |
 
 **JavaScript** (`qml/Installer/`), `.pragma library`, facts and words only, nothing visual:
 
@@ -129,7 +130,8 @@ removed leaves neither, and what installed before it stays installed.
 
 A `PackageModules` read whose call failed answers `read` false: the list stays
 as it was, and `CatalogClient` says what it couldn't read (`loadFailed()`,
-`loadError()`).
+`loadError()`). Logos's names that couldn't be read keep the last ones and
+don't fail the load.
 
 The category list has no "All": each app adds its own.
 

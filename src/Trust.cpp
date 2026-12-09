@@ -452,6 +452,8 @@ QVariantMap summary(const QList<Package>& packages, const QVariantList& trustedK
             verdict[QStringLiteral("builtIn")] = true;
         if (p.reserved)
             verdict[QStringLiteral("reserved")] = true;
+        if (p.official)
+            verdict[QStringLiteral("official")] = true;
         if (p.backendTaken)
             verdict[QStringLiteral("backendTaken")] = true;
         if (p.checkFailed)
@@ -484,6 +486,8 @@ QVariantMap summary(const QList<Package>& packages, const QVariantList& trustedK
             row[QStringLiteral("builtIn")] = true;
         if (p.reserved)
             row[QStringLiteral("reserved")] = true;
+        if (p.official)
+            row[QStringLiteral("official")] = true;
         if (p.backendTaken)
             row[QStringLiteral("backendTaken")] = true;
         if (p.checkFailed)

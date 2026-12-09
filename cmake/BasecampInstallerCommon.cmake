@@ -6,7 +6,8 @@
 # include path, links Qt6::Core and Qt6::Network, and builds with AUTOMOC: the
 # headers with Q_OBJECT are listed so it finds them.
 #
-# Who signed a package (Trust.h), for a consumer that shows it: add
+# Who signed a package (Trust.h), and the names only Logos may publish under
+# (LogosNames.h), for a consumer that shows it: add
 # ${BASECAMP_INSTALLER_COMMON_TRUST_SOURCES} and link ICU, as Qt does:
 #   find_package(ICU REQUIRED COMPONENTS uc i18n) ... ICU::i18n ICU::uc
 # They need nothing else of the library, so Basecamp builds them alone. An app
@@ -56,7 +57,9 @@ set(BASECAMP_INSTALLER_COMMON_MODEL_SOURCES
     "${_bic_root}/src/Types.cpp"
 )
 set(BASECAMP_INSTALLER_COMMON_TRUST_SOURCES
+    "${_bic_root}/include/logos/installer/LogosNames.h"
     "${_bic_root}/include/logos/installer/Trust.h"
+    "${_bic_root}/src/LogosNames.cpp"
     "${_bic_root}/src/Trust.cpp"
 )
 set(BASECAMP_INSTALLER_COMMON_PACKAGE_TRUST_SOURCES

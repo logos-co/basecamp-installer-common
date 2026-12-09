@@ -7,7 +7,8 @@
 namespace logos::installer {
 
 QVariantMap trustOfBrought(const PackageModel& model, const QVariantList& brought,
-                           const QVariantList& keys, bool keysRead, const QString& about)
+                           const QVariantList& keys, bool keysRead, const QString& about,
+                           const trust::OfficialNames& official)
 {
     const QStringList trusted = keysRead ? trust::trustedDids(keys) : QStringList{};
     QList<trust::Package> packages;
@@ -27,8 +28,9 @@ QVariantMap trustOfBrought(const PackageModel& model, const QVariantList& brough
         const QVariantMap picked = versions.value(b.value(QStringLiteral("selectedVersionIndex")).toInt()).toMap();
         const QString rootHash = picked.isEmpty() ? row.value(QStringLiteral("hash")).toString()
                                                   : picked.value(QStringLiteral("rootHash")).toString();
-        packages << trust::fromCatalog(name, b.value(QStringLiteral("version")).toString(), rootHash,
-                                       versions, trusted);
+        packages << trust::underLogosNames(
+            trust::fromCatalog(name, b.value(QStringLiteral("version")).toString(), rootHash, versions, trusted),
+            official);
     }
     const QVariantMap verdicts = keysRead ? trust::summary(packages, keys, about)
                                           : trust::summary(trust::unchecked(packages), {}, about);

@@ -46,11 +46,12 @@ struct Wallet {
         model.setCatalog({wallet, signer, catalogRow("repo1", "token_list", "0.1.0", "T", {}, {}, "core")});
         model.setInstalled({installed("token_list", "0.1.0", "T")});
     }
-    QVariantMap verdicts(const QVariantMap& versions = {}, bool keysRead = true)
+    QVariantMap verdicts(const QVariantMap& versions = {}, bool keysRead = true,
+                         const logos::trust::OfficialNames& official = {})
     {
         const int row = model.rowOf("wallet_ui", "repo1");
         return trustOfBrought(model, model.packagesBroughtBy(row, {}, versions), kLogosTrusted, keysRead,
-                              "wallet_ui");
+                              "wallet_ui", official);
     }
 };
 
@@ -88,6 +89,30 @@ TEST(without_the_keyring_no_signer_is_trusted) {
     CHECK_EQ(statusOf(v, "wallet_ui"), QStringLiteral("unknown"));
     CHECK_EQ(statusOf(v, "signer"), QStringLiteral("unknown"));
     CHECK_EQ(statusOf(v, "token_list"), QStringLiteral("unsigned"));
+}
+
+// Where Basecamp holds Logos's names, what would install under one is
+// Logos's to publish: its dialog refuses anything else, and the details say
+// so. What stays on disk asks nothing.
+TEST(what_installs_under_logoss_names_is_logoss_alone) {
+    using logos::trust::OfficialNames;
+    Wallet w;
+    const OfficialNames names(QStringList{"signer", "token_list", "wallet_ui", "wallet_ui_backend"});
+    QVariantMap v = w.verdicts({}, true, names);
+    CHECK_EQ(statusOf(v, "signer"), QStringLiteral("invalid"));
+    CHECK(v.value("signer").toMap().value("official").toBool());
+    CHECK_EQ(statusOf(v, "wallet_ui"), QStringLiteral("trusted"));
+    CHECK_EQ(statusOf(v, "token_list"), QStringLiteral("unsigned"));
+    CHECK(!v.value("token_list").toMap().value("official").toBool());
+    // The release Logos signed is Logos's own.
+    CHECK_EQ(statusOf(w.verdicts({{"signer", "1.0.0"}}, true, names), "signer"), QStringLiteral("trusted"));
+    // Without the keyring, refused all the same.
+    v = w.verdicts({}, false, names);
+    CHECK_EQ(statusOf(v, "signer"), QStringLiteral("invalid"));
+    CHECK(v.value("signer").toMap().value("official").toBool());
+    // None held, as in a Basecamp its developer built or before Logos's
+    // catalogue has been read: whoever signed it.
+    CHECK_EQ(statusOf(w.verdicts({}, true, OfficialNames()), "signer"), QStringLiteral("untrusted"));
 }
 
 // A release keeps its signature and digest through the model.

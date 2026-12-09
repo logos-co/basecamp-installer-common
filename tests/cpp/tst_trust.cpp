@@ -225,6 +225,24 @@ TEST(aCheckThatFailedBlocksAndSaysSo)
     CHECK_EQ(verdict.value(QStringLiteral("checkFailed")).toBool(), true);
 }
 
+// A name in Logos's catalogue that another key signed blocks, says why, and
+// offers nobody for trust: trusting its signer wouldn't make it Logos's.
+TEST(aCatalogueNameNotSignedByLogosBlocksAndSaysSo)
+{
+    Package app{QStringLiteral("wallet_ui"), {}, Status::Invalid, kOtherDid};
+    app.official = true;
+    const QVariantMap s = summary({app}, {}, QStringLiteral("wallet_ui"));
+    CHECK_EQ(s.value(QStringLiteral("blocked")).toBool(), true);
+    CHECK_EQ(s.value(QStringLiteral("canTrust")).toBool(), false);
+    CHECK(s.value(QStringLiteral("publishers")).toList().isEmpty());
+    const QVariantMap row = s.value(QStringLiteral("packages")).toList().value(0).toMap();
+    CHECK_EQ(row.value(QStringLiteral("official")).toBool(), true);
+    const QVariantMap verdict =
+        s.value(QStringLiteral("byName")).toMap().value(QStringLiteral("wallet_ui")).toMap();
+    CHECK_EQ(verdict.value(QStringLiteral("official")).toBool(), true);
+    CHECK(!verdict.contains(QStringLiteral("reserved")));
+}
+
 // Nothing to decide, but each row still says who signed it: before, a
 // fully trusted install showed nothing at all.
 TEST(aFullyTrustedInstallAsksNothingButSaysWhoSignedIt)
