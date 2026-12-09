@@ -49,9 +49,11 @@ struct Package {
     QString sha256{};      // the catalogue's digest of the whole file, its manifest included
     bool installed = false;
     bool offered = false;
-    // Basecamp's own rules, set by it before summary():
+    // Basecamp's own rules, set by it before summary(), and Logos's names
+    // (LogosNames.h's underLogosNames()), set by the installer apps too:
     bool builtIn = false;      // one of Basecamp's own apps, whoever signed it: Invalid
     bool reserved = false;     // ships with Basecamp, and not signed by Logos: Invalid
+    bool official = false;     // a name in Logos's catalogue, and not signed by Logos: Invalid
     bool backendTaken = false; // an app whose `<name>_backend` another installed package has: Invalid
     bool checkFailed = false;  // its signature check didn't answer: Invalid, nothing to go on
     QString replacesSignedBy{};  // the key that signed the copy it replaces, when another signs it

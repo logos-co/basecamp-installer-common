@@ -43,6 +43,10 @@ TestCase {
                 "Comes with Basecamp and updates only with it")
         compare(Trust.description({ status: "invalid", reserved: true }),
                 "Comes with Basecamp, so only Logos can update it")
+        compare(Trust.description({ status: "invalid", official: true }),
+                "Uses the name of a Logos package, so only Logos can publish it")
+        compare(Trust.tone({ status: "trusted", publisher: "Acme", official: true }), "danger")
+        verify(!Trust.isCheck({ status: "invalid", official: true }))
         // A check that didn't answer is not a damaged file.
         compare(Trust.description({ status: "invalid", checkFailed: true }),
                 "Couldn't check who signed it. Try again")

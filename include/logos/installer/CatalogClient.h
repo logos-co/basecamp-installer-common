@@ -49,6 +49,11 @@ public:
     // read everything. With hasLoaded(), the list shown is the last good one.
     QString loadError() const { return m_loadError; }
 
+    // The names only Logos publishes under, as package_downloader held them at
+    // the last load that read them (after the catalog, which teaches them).
+    // They only grow; none until it has read Logos's catalogue.
+    QStringList logosNames() const { return m_logosNames; }
+
     QVariantList repositories() const { return m_repositories; }
     int repositoryCount() const { return m_repositories.size(); }
     // URL to label, and "local" to its label.
@@ -79,6 +84,7 @@ private:
     void whenStarted(std::function<void()> then);
     void reload();
     void applyRepositories(const QVariantList& repositories);
+    void addLogosNames(const QStringList& names);
     void readDownloadSource();
     void readStorageState();
     void setLoading(bool loading);
@@ -97,6 +103,7 @@ private:
     bool m_hasLoaded = false;
     QString m_loadError;
 
+    QStringList m_logosNames;
     QVariantList m_repositories;
     QVariantMap m_repositoryLabels;
     QStringList m_sourceOrder;

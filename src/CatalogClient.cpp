@@ -6,6 +6,7 @@
 
 #include <QDebug>
 #include <QPointer>
+#include <QSet>
 #include <QTimer>
 
 #include <utility>
@@ -116,23 +117,29 @@ void CatalogClient::reload()
         self->m_modules->getCatalog([self, current, failed, repositories](const QVariantList& catalog, bool read) {
             if (!current()) return;
             if (!read) return failed("the catalog");
-            self->m_modules->getInstalledPackages(
-                [self, current, failed, repositories, catalog](const QVariantList& installed, bool read) {
-                    if (!current()) return;
-                    if (!read) return failed("the installed packages");
-                    self->m_modules->getValidVariants(
-                        [self, current, failed, repositories, catalog, installed](const QStringList& variants,
-                                                                                bool read) {
-                            if (!current()) return;
-                            if (!read) return failed("this host's variants");
-                            self->applyRepositories(repositories);
-                            self->m_model->update(catalog, installed, variants);
-                            self->m_hasLoaded = true;
-                            self->m_loadError.clear();
-                            self->setLoading(false);
-                            emit self->loaded();
-                        });
-                });
+            // Read after the catalog, which teaches them; one that fails keeps the last.
+            self->m_modules->getLogosNames([self, current, failed, repositories, catalog](const QStringList& names,
+                                                                                       bool namesRead) {
+                if (!current()) return;
+                if (namesRead) self->addLogosNames(names);
+                self->m_modules->getInstalledPackages(
+                    [self, current, failed, repositories, catalog](const QVariantList& installed, bool read) {
+                        if (!current()) return;
+                        if (!read) return failed("the installed packages");
+                        self->m_modules->getValidVariants(
+                            [self, current, failed, repositories, catalog, installed](const QStringList& variants,
+                                                                                    bool read) {
+                                if (!current()) return;
+                                if (!read) return failed("this host's variants");
+                                self->applyRepositories(repositories);
+                                self->m_model->update(catalog, installed, variants);
+                                self->m_hasLoaded = true;
+                                self->m_loadError.clear();
+                                self->setLoading(false);
+                                emit self->loaded();
+                            });
+                    });
+            });
         });
     });
 }
@@ -158,6 +165,18 @@ void CatalogClient::applyRepositories(const QVariantList& repositories)
     m_sourceOrder = order;
     m_defaultRepositoryUrl = defaultUrl;
     emit repositoriesChanged();
+}
+
+// Each once, case-insensitively, as a file system matches them.
+void CatalogClient::addLogosNames(const QStringList& names)
+{
+    QSet<QString> seen;
+    for (const QString& name : std::as_const(m_logosNames)) seen.insert(name.toCaseFolded());
+    for (const QString& name : names) {
+        if (name.isEmpty() || seen.contains(name.toCaseFolded())) continue;
+        seen.insert(name.toCaseFolded());
+        m_logosNames << name;
+    }
 }
 
 void CatalogClient::readDownloadSource()

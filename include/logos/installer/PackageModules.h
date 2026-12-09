@@ -27,6 +27,13 @@ public:
     // package_downloader.refreshCatalog(): fetch every repository again.
     // `error` is empty on success.
     virtual void refreshCatalog(std::function<void(const QString& error)> done) = 0;
+    // package_downloader.getLogosNames(): the names only Logos publishes under,
+    // as it has read them from Logos's catalogue. A backend that doesn't say
+    // what Basecamp judges needn't read them.
+    virtual void getLogosNames(std::function<void(const QStringList&, bool read)> done)
+    {
+        done({}, false);
+    }
     virtual void getDownloadSource(std::function<void(const QString&)> done) = 0;
     // {state, error}
     virtual void getStorageState(std::function<void(const QVariantMap&)> done) = 0;

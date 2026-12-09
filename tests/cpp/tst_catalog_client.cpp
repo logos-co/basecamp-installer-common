@@ -24,6 +24,7 @@ struct FakeModules : PackageModules {
     QVariantList catalog{catalogRow("https://default", "wallet_ui", "1.0", "H", {}, {"linux-x86_64"})};
     QVariantList installedPackages{installed("wallet_ui", "1.0", "H")};
     QStringList variants{"linux-x86_64"};
+    QStringList logosNames;
     QString downloadSource = "any";
     QList<QVariantMap> storage{QVariantMap{{"state", "running"}}};
     QString refreshError;
@@ -58,6 +59,12 @@ struct FakeModules : PackageModules {
         calls << "getCatalog";
         const bool read = !failing.contains("getCatalog");
         answer([done, c = catalog, read] { done(read ? c : QVariantList{}, read); });
+    }
+    void getLogosNames(std::function<void(const QStringList&, bool)> done) override
+    {
+        calls << "getLogosNames";
+        const bool read = !failing.contains("getLogosNames");
+        answer([done, n = logosNames, read] { done(read ? n : QStringList{}, read); });
     }
     void refreshCatalog(std::function<void(const QString&)> done) override
     {
@@ -105,7 +112,8 @@ TEST(a_load_starts_the_downloader_then_reads_everything_in_order) {
     client.load();
 
     CHECK_EQ(modules.calls.value(0), QStringLiteral("start"));
-    const QStringList chain{"listRepositories", "getCatalog", "getInstalledPackages", "getValidVariants"};
+    const QStringList chain{"listRepositories", "getCatalog", "getLogosNames", "getInstalledPackages",
+                            "getValidVariants"};
     QStringList seen;
     for (const QString& c : modules.calls) if (chain.contains(c)) seen << c;
     CHECK_EQ(seen, chain);
@@ -317,6 +325,57 @@ TEST(a_load_with_a_failed_read_keeps_the_last_list) {
         CHECK(model.index(0).data(PackageModel::IsInstalledRole).toBool());
         CHECK_EQ(client.repositoryCount(), 2);
     }
+}
+
+// Read after the catalog, which teaches them. They only grow, each once
+// whatever its case.
+TEST(logos_names_are_read_after_the_catalog_and_only_grow) {
+    FakeModules modules;
+    modules.logosNames = {"wallet_ui", "wallet_ui_backend"};
+    PackageModel model;
+    CatalogClient client(&modules, &model);
+    CHECK(client.logosNames().isEmpty());
+    client.load();
+    CHECK_EQ(client.logosNames(), (QStringList{"wallet_ui", "wallet_ui_backend"}));
+    modules.logosNames = {"Wallet_UI", "chat_module", ""};
+    client.refresh();
+    CHECK_EQ(client.logosNames(), (QStringList{"wallet_ui", "wallet_ui_backend", "chat_module"}));
+    modules.logosNames = {};
+    client.refresh();
+    CHECK_EQ(client.logosNames(), (QStringList{"wallet_ui", "wallet_ui_backend", "chat_module"}));
+}
+
+// Names that couldn't be read keep the last, and don't fail the list.
+TEST(logos_names_that_cant_be_read_keep_the_last_and_the_list_loads) {
+    FakeModules modules;
+    modules.logosNames = {"wallet_ui"};
+    PackageModel model;
+    CatalogClient client(&modules, &model);
+    client.load();
+    modules.failing << "getLogosNames";
+    modules.logosNames = {"chat_module"};
+    int loaded = 0;
+    QObject::connect(&client, &CatalogClient::loaded, &client, [&] { ++loaded; });
+    client.refresh();
+    CHECK_EQ(loaded, 1);
+    CHECK_EQ(client.loadError(), QString());
+    CHECK_EQ(client.logosNames(), QStringList{"wallet_ui"});
+}
+
+// A backend that doesn't override getLogosNames reads none.
+TEST(a_backend_without_logos_names_reads_none) {
+    struct Older : FakeModules {
+        void getLogosNames(std::function<void(const QStringList&, bool)> done) override
+        {
+            PackageModules::getLogosNames(std::move(done));
+        }
+    } modules;
+    modules.logosNames = {"wallet_ui"};
+    PackageModel model;
+    CatalogClient client(&modules, &model);
+    client.load();
+    CHECK(client.hasLoaded());
+    CHECK(client.logosNames().isEmpty());
 }
 
 // A first load that fails says so; the next good one clears it.
