@@ -208,7 +208,8 @@ public:
 
     // `on_check(handle)` runs, off the SDK's threads, when a request this client raised and that is not
     // settled is due to be asked about (`getIntentResult`): 1 s after it was raised, 2 s later, then
-    // every 4 s, until intents_module answers about it (settled, a failure, or cancelled). Not
+    // every 4 s, until `get_intent_result` answers that it is settled or that the handle is unknown. A
+    // request whose last check has not returned is not due again until it has. Not
     // `intent_resolved_event`: a broadcast no rule lets a backend receive (basecamp-fixes, 2026-12-10).
     struct Events {
         std::function<void(const std::string& handle)> on_check;
@@ -339,13 +340,15 @@ public:
 
     // Pulls the outcome of a request this requester raised, once it settled (`get_intent_result` with
     // the receipt). Answers nothing for another module's handle, while it is still pending, or when the call
-    // got no answer (it is asked about again). A failure answer settles it: `unknown-handle` as "unknown"
-    // (Fable F2), any other as "failed".
+    // got no answer (it is asked about again). Of the failure answers, only `unknown-handle` settles it, as
+    // "unknown" (Fable F2): the intents client stops asking on the same answer. Any other failure says
+    // nothing of the outcome; the request stays held and is asked about again.
     std::optional<SettledRequest> settle(std::string_view handle);
     // Pulls every pending request's outcome.
     std::vector<SettledRequest> settleAll();
 
-    // `cancel_intent` for a request this requester raised.
+    // `cancel_intent` for a request this requester raised. It settles nothing: an accepted cancel brings
+    // the next check forward, and `settle` reads the "cancelled" outcome.
     logos::sdk::Result<bool> cancel(std::string_view handle);
 
     std::vector<PendingRequest> pending() const;

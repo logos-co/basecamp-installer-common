@@ -636,7 +636,8 @@ void testRequests() {
     CHECK(!req.settle("other-module").has_value());  // another module's request
 
     // [Fable F2] A call with no answer keeps the request; intents_module no longer knowing it is an outcome
-    // not known, never "failed"; any other failure answer settles it as failed.
+    // not known, never "failed". [Fable, fix round, point 2] No other failure answer ends it: the intents
+    // client stops asking only on `unknown-handle` too.
     using logos::sdk::Failure;
     using logos::sdk::ErrorCode;
     intents.failures[up->handle] = Failure(ErrorCode::Transport, "route ended");
@@ -648,9 +649,16 @@ void testRequests() {
     CHECK(lost && lost->outcome.resolved && !lost->outcome.approved);
     CHECK(lost && lost->outcome.resolution == "unknown" && lost->outcome.error_code == "unknown-handle");
     CHECK(!req.settle(up->handle).has_value());  // settled once
-    intents.failures[launch->handle] = Failure(ErrorCode::Module, "bad-request: wrong receipt");
-    auto bad = req.settle(launch->handle);
-    CHECK(bad && bad->outcome.resolution == "failed" && bad->outcome.error_code == "bad-request");
+    for (const char* other : {"bad-request: wrong receipt", "rate-limited", "unavailable", "failed"}) {
+        intents.failures[launch->handle] = Failure(ErrorCode::Module, other);
+        CHECK(!req.settle(launch->handle).has_value());
+        const auto still = req.pending();
+        CHECK(std::any_of(still.begin(), still.end(),
+                          [&](const PendingRequest& p) { return p.handle == launch->handle; }));
+    }
+    intents.failures[launch->handle] = Failure(ErrorCode::Module, "unknown-handle");
+    auto gone = req.settle(launch->handle);
+    CHECK(gone && gone->outcome.resolution == "unknown");
     // A Module failure that is not an intents answer is no answer.
     auto again = req.requestUninstall("delivery-demo", "1.0.0");
     CHECK(again.has_value());
@@ -742,69 +750,95 @@ void testIntentPollSchedule() {
     using detail::IntentPollSchedule;
     using std::chrono::milliseconds;
     const auto t0 = IntentPollSchedule::Clock::time_point{} + std::chrono::hours(1);
+    // A question that comes back at once: the schedule alone (the asks still out are below).
+    auto asked = [](IntentPollSchedule& sch, IntentPollSchedule::Clock::time_point at) {
+        auto d = sch.due(at);
+        for (const auto& h : d) sch.back(h);
+        return d;
+    };
     IntentPollSchedule s;
     CHECK(!s.next().has_value());
-    CHECK(s.due(t0 + milliseconds(60000)).empty());  // nothing raised: nothing asked, ever
+    CHECK(asked(s, t0 + milliseconds(60000)).empty());  // nothing raised: nothing asked, ever
 
     s.watch("h1", t0);
     CHECK(s.next() == t0 + milliseconds(1000));
-    CHECK(s.due(t0 + milliseconds(999)).empty());
-    CHECK(s.due(t0 + milliseconds(1000)) == std::vector<std::string>{"h1"});
-    CHECK(s.due(t0 + milliseconds(1000)).empty());  // once per time
+    CHECK(asked(s, t0 + milliseconds(999)).empty());
+    CHECK(asked(s, t0 + milliseconds(1000)) == std::vector<std::string>{"h1"});
+    CHECK(asked(s, t0 + milliseconds(1000)).empty());  // once per time
     CHECK(s.next() == t0 + milliseconds(3000));
-    CHECK(s.due(t0 + milliseconds(3000)) == std::vector<std::string>{"h1"});
+    CHECK(asked(s, t0 + milliseconds(3000)) == std::vector<std::string>{"h1"});
     CHECK(s.next() == t0 + milliseconds(7000));
-    CHECK(s.due(t0 + milliseconds(7000)) == std::vector<std::string>{"h1"});
+    CHECK(asked(s, t0 + milliseconds(7000)) == std::vector<std::string>{"h1"});
     CHECK(s.next() == t0 + milliseconds(11000));  // 4 s from here on
-    CHECK(s.due(t0 + milliseconds(11000)) == std::vector<std::string>{"h1"});
+    CHECK(asked(s, t0 + milliseconds(11000)) == std::vector<std::string>{"h1"});
     CHECK(s.next() == t0 + milliseconds(15000));
 
     // Still asked about after a minute: a person may take that long.
     auto at = t0 + milliseconds(15000);
-    for (int i = 0; i < 15; ++i, at += milliseconds(4000)) CHECK(s.due(at) == std::vector<std::string>{"h1"});
+    for (int i = 0; i < 15; ++i, at += milliseconds(4000)) CHECK(asked(s, at) == std::vector<std::string>{"h1"});
 
     // Another request: from 1 s again, both asked about.
     s.watch("h2", at);
     CHECK(s.next() == at + milliseconds(1000));
-    CHECK((s.due(at + milliseconds(1000)) == std::vector<std::string>{"h1", "h2"}));
+    CHECK((asked(s, at + milliseconds(1000)) == std::vector<std::string>{"h1", "h2"}));
 
     // An answer about one leaves the other; an answer about the last stops the asking.
     s.forget("h1");
     CHECK(s.size() == 1u);
-    CHECK(s.due(at + milliseconds(3000)) == std::vector<std::string>{"h2"});
+    CHECK(asked(s, at + milliseconds(3000)) == std::vector<std::string>{"h2"});
     s.forget("h2");
     CHECK(!s.next().has_value());
-    CHECK(s.due(at + milliseconds(60000)).empty());
+    CHECK(asked(s, at + milliseconds(60000)).empty());
 
     // [Fable F2] Asks with no answer back off: 8 s, 16 s, then every 30 s. One round counts once; an
     // answer brings the asking back to every 4 s; a new request to 1 s.
     IntentPollSchedule b;
     b.watch("h3", t0);
-    CHECK(b.due(t0 + milliseconds(1000)) == std::vector<std::string>{"h3"});
+    CHECK(asked(b, t0 + milliseconds(1000)) == std::vector<std::string>{"h3"});
     b.unanswered(t0 + milliseconds(1010));
     CHECK(b.next() == t0 + milliseconds(1010 + 8000));
     b.unanswered(t0 + milliseconds(1020));  // the same round
     CHECK(b.next() == t0 + milliseconds(1010 + 8000));
     auto u = t0 + milliseconds(9010);
-    CHECK(b.due(u) == std::vector<std::string>{"h3"});
+    CHECK(asked(b, u) == std::vector<std::string>{"h3"});
     CHECK(b.next() == u + milliseconds(8000));  // a backoff stays until the asks are answered
     b.unanswered(u + milliseconds(10));
     CHECK(b.next() == u + milliseconds(10 + 16000));
     u += milliseconds(10 + 16000);
-    CHECK(b.due(u) == std::vector<std::string>{"h3"});
+    CHECK(asked(b, u) == std::vector<std::string>{"h3"});
     b.unanswered(u + milliseconds(10));
     CHECK(b.next() == u + milliseconds(10 + 30000));
     u += milliseconds(10 + 30000);
-    CHECK(b.due(u) == std::vector<std::string>{"h3"});
+    CHECK(asked(b, u) == std::vector<std::string>{"h3"});
     b.unanswered(u + milliseconds(10));
     CHECK(b.next() == u + milliseconds(10 + 30000));  // never longer
     u += milliseconds(10 + 30000);
-    CHECK(b.due(u) == std::vector<std::string>{"h3"});
+    CHECK(asked(b, u) == std::vector<std::string>{"h3"});
     b.answered();
-    CHECK(b.due(u + milliseconds(30000)) == std::vector<std::string>{"h3"});
+    CHECK(asked(b, u + milliseconds(30000)) == std::vector<std::string>{"h3"});
     CHECK(b.next() == u + milliseconds(30000 + 4000));
     b.watch("h4", u + milliseconds(31000));
     CHECK(b.next() == u + milliseconds(31000 + 1000));
+
+    // [Fable, fix round, point 1] A request whose last question has not come back is not asked about
+    // again until it has; the times go on, and a request that has come back is asked about.
+    IntentPollSchedule o;
+    o.watch("h5", t0);
+    o.watch("h6", t0);
+    CHECK((o.due(t0 + milliseconds(1000)) == std::vector<std::string>{"h5", "h6"}));
+    CHECK(o.isOut("h5") && o.isOut("h6"));
+    o.back("h6");
+    CHECK(o.due(t0 + milliseconds(3000)) == std::vector<std::string>{"h6"});  // h5 is still out
+    CHECK(o.next() == t0 + milliseconds(7000));
+    CHECK(o.due(t0 + milliseconds(7000)).empty());  // neither came back: nothing more queued
+    CHECK(o.next() == t0 + milliseconds(11000));
+    o.back("h5");
+    o.back("h6");
+    CHECK((o.due(t0 + milliseconds(11000)) == std::vector<std::string>{"h5", "h6"}));
+    o.forget("h5");  // answered while out: gone, and not out
+    CHECK(!o.isOut("h5") && o.size() == 1u);
+    o.back("h5");    // its question returns after: nothing changes
+    CHECK(o.size() == 1u);
     IntentPollSchedule idle;
     idle.unanswered(t0);  // nothing held: nothing scheduled
     CHECK(!idle.next().has_value());

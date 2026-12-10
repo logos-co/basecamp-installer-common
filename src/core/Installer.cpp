@@ -20,7 +20,6 @@ using ::logos::sdk::unexpected;
 
 Failure modErr(std::string msg) { return Failure(ErrorCode::Module, std::move(msg)); }
 Failure notReadyErr(std::string msg) { return Failure(ErrorCode::NotReady, std::move(msg)); }
-std::string failMsg(const Failure& f) { return f.message.value_or("error"); }
 
 const cbor::Value* mapField(const cbor::Value& map, std::string_view key) {
     if (map.kind() != cbor::Kind::Map) return nullptr;
@@ -651,21 +650,20 @@ std::optional<SettledRequest> PackageRequester::settle(std::string_view handle) 
     }
     auto outcome = intents_->getIntentResult(held.request.handle, held.receipt);
     if (!outcome) {
-        // No answer (no route, a transport failure): still held, asked about again.
+        // Only a handle intents_module no longer knows ends the request; the intents client stops asking on the
+        // same answer and no other (intent_poll.hpp). Anything else, no answer or another failure, tells
+        // nothing of the request's outcome: still held, asked about again. [Fable F2] An unknown handle (a
+        // restart cancels every waiting intent; a settled result is kept 10 minutes) is an outcome not known,
+        // never "failed": the person may have approved, and the shell may have carried it out.
         const auto code = intentsAnswerCode(outcome.error());
-        if (!code) return std::nullopt;
-        // intents_module answered with a failure: the request is over. [Fable F2] A handle it no longer knows
-        // (a restart cancels every waiting intent; a settled result is kept 10 minutes) is an outcome not
-        // known, never "failed": the person may have approved, and the shell may have carried it out.
+        if (code != "unknown-handle") return std::nullopt;
         std::lock_guard<std::mutex> lock(mu_);
         held_.erase(held.request.handle);
         IntentOutcomeRecord rec;
         rec.resolved = true;
-        rec.resolution = *code == "unknown-handle" ? "unknown" : "failed";
+        rec.resolution = "unknown";
         rec.error_code = *code;
-        rec.error_message = *code == "unknown-handle"
-                                ? std::string("intents_module no longer knows this request; what was done is not known")
-                                : failMsg(outcome.error());
+        rec.error_message = "intents_module no longer knows this request; what was done is not known";
         return SettledRequest{held.request, rec};
     }
     if (!outcome->resolved) return std::nullopt;

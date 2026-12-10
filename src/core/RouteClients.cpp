@@ -629,6 +629,9 @@ struct RouteIntentsClient::Impl {
         schedule.forget(std::string(handle));
     }
 
+    // A cancel was accepted: ask about it soon, to read the outcome.
+    void soon(std::string_view handle) { watch(std::string(handle)); }
+
     // [Fable F2] An ask with no answer backs the asking off; an answer brings it back.
     void unanswered() {
         {
@@ -673,6 +676,8 @@ struct RouteIntentsClient::Impl {
                         cb = events.on_check;
                     }
                     if (cb) cb(handle);
+                    std::lock_guard<std::mutex> l(poll_mu);
+                    schedule.back(handle);  // asked about again from the next time on
                 });
             }
             lock.lock();
@@ -792,7 +797,10 @@ Result<IntentOutcomeRecord> RouteIntentsClient::getIntentResult(std::string_view
         return unexpected(std::move(r).error());
     }
     if (const auto* f = std::get_if<::intents::Get_intent_result_response_AR_Map_failure>(&r->arm)) {
-        impl_->forget(handle);
+        // Only a handle intents_module no longer knows ends the request (`PackageRequester::settle` ends it on
+        // the same answer); any other failure is asked about again, as a call with no answer is.
+        if (f->failure.code == ::intents::Error_code::Unknown_handle) impl_->forget(handle);
+        else impl_->unanswered();
         return unexpected(records::intentsFailure(f->failure));
     }
     const auto& s = std::get<::intents::Get_intent_result_response_AR_Map_state>(r->arm);
@@ -809,13 +817,14 @@ Result<bool> RouteIntentsClient::cancelIntent(std::string_view handle, std::stri
             return c.prepare_cancel_intent(req, t, std::forward<decltype(cb)>(cb));
         },
         "cancel_intent timed out");
+    // A cancel ends nothing here: the request leaves the schedule when `get_intent_result` reads its outcome
+    // (intent_poll.hpp), and an accepted cancel brings that ask forward.
     if (!r) return unexpected(std::move(r).error());
     if (const auto* f = std::get_if<::intents::Cancel_intent_response_AR_Map_failure>(&r->arm)) {
-        impl_->forget(handle);
         return unexpected(records::intentsFailure(f->failure));
     }
     const bool cancelled = std::get<::intents::Cancel_intent_response_AR_Map_cancelled>(r->arm).cancelled;
-    if (cancelled) impl_->forget(handle);
+    if (cancelled) impl_->soon(handle);
     return cancelled;
 }
 
