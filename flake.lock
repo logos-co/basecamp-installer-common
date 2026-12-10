@@ -83,19 +83,18 @@
         ]
       },
       "locked": {
-        "lastModified": 1796877657,
-        "narHash": "sha256-Ha4CKh2qslpaZNA+Y/qpYCEY47q45B0OA1J8JtADCIQ=",
-        "ref": "step12/access-roots",
-        "rev": "af8508caa8660205b712a95864ed54c3b17b1dbd",
-        "revCount": 99,
-        "type": "git",
-        "url": "file:///Volumes/lcn-apfs/bc-apps/sdk-cpp-roots"
+        "lastModified": 1796885264,
+        "narHash": "sha256-Aey5yINJhglm/NpbS5BtyljYGhfkRQQe8i0wlmZC7Lo=",
+        "owner": "logos-co",
+        "repo": "logos-sdk-cpp",
+        "rev": "90b53b91c5430db37a7c944275999b2fb774530c",
+        "type": "github"
       },
       "original": {
-        "ref": "step12/access-roots",
-        "rev": "af8508caa8660205b712a95864ed54c3b17b1dbd",
-        "type": "git",
-        "url": "file:///Volumes/lcn-apfs/bc-apps/sdk-cpp-roots"
+        "owner": "logos-co",
+        "repo": "logos-sdk-cpp",
+        "rev": "90b53b91c5430db37a7c944275999b2fb774530c",
+        "type": "github"
       }
     },
     "logos-view-module": {
