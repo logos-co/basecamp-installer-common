@@ -47,6 +47,7 @@ struct Package {
     QString signerName{};  // the package's own claim: shown, never trusted
     QString signerUrl{};
     QString sha256{};      // the catalogue's digest of the whole file, its manifest included
+    QStringList origins{}; // the catalogues listing this release (fromCatalog()): words only
     bool installed = false;
     bool offered = false;
     // Basecamp's own rules, set by it before summary(), and Logos's names
@@ -54,6 +55,7 @@ struct Package {
     bool builtIn = false;      // one of Basecamp's own apps, whoever signed it: Invalid
     bool reserved = false;     // ships with Basecamp, and not signed by Logos: Invalid
     bool official = false;     // a name in Logos's catalogue, and not signed by Logos: Invalid
+    bool listedByLogos = false; // official, unsigned and only in Logos's own index: only the words differ
     bool backendTaken = false; // an app whose `<name>_backend` another installed package has: Invalid
     bool checkFailed = false;  // its signature check didn't answer: Invalid, nothing to go on
     QString replacesSignedBy{};  // the key that signed the copy it replaces, when another signs it
@@ -136,7 +138,8 @@ QString publisherUrl(const QString& url, const QString& did, const LogosKeys& lo
 //                untrusted one claims. A package `installed` already, or only
 //                `offered`, is shown here and nowhere else: it asks nothing.
 // Every name and URL in it has been through shown(). A package signed with a
-// revoked Logos key is Invalid.
+// revoked Logos key is Invalid, and `revoked` in its row and verdict; one
+// `official` and `listedByLogos` has that in both too, for the words only.
 QVariantMap summary(const QList<Package>& packages, const QVariantList& trustedKeys,
                     const QString& about = {}, const LogosKeys& logos = logosKeys());
 

@@ -293,13 +293,18 @@ Package fromCatalog(const QString& name, const QString& version, const QString& 
         const QVariantMap signature = entry.value(QStringLiteral("signature")).toMap();
         const QString did = signature.value(QStringLiteral("did")).toString();
         const QString sha256 = entry.value(QStringLiteral("sha256")).toString();
+        // The catalogue that lists it, an included one's own URL too: only
+        // the words for a release under a Logos name depend on it.
+        const QString origin = entry.value(QStringLiteral("originRepositoryUrl")).toString();
         if (found) {
             // Which of them the downloader takes is not ours to guess; nor,
             // unsigned, which file, as only its digest pins its manifest.
             if (did != package.did || (did.isEmpty() && sha256 != package.sha256))
                 return Package{name, version, Status::Unknown};
+            if (!origin.isEmpty() && !package.origins.contains(origin)) package.origins << origin;
             continue;
         }
+        if (!origin.isEmpty()) package.origins << origin;
         const QVariantMap signer = signature.value(QStringLiteral("signer")).toMap();
         package.did = did;
         package.sha256 = sha256;
@@ -436,8 +441,10 @@ QVariantMap summary(const QList<Package>& packages, const QVariantList& trustedK
     bool blocked = false;
     Package aboutPackage;   // `about`, if it waits on its signer being trusted
     for (Package p : packages) {
-        // Signed with a key Logos revoked: as good as a signature that fails.
-        if (!p.did.isEmpty() && logos.revoked.contains(p.did))
+        // Signed with a key Logos revoked: as good as a signature that fails,
+        // and worded as what it is.
+        const bool revoked = !p.did.isEmpty() && logos.revoked.contains(p.did);
+        if (revoked)
             p.status = Status::Invalid;
         QVariantMap verdict{{QStringLiteral("status"), statusName(p.status)}};
         if (p.status == Status::Trusted) {
@@ -454,6 +461,10 @@ QVariantMap summary(const QList<Package>& packages, const QVariantList& trustedK
             verdict[QStringLiteral("reserved")] = true;
         if (p.official)
             verdict[QStringLiteral("official")] = true;
+        if (p.official && p.listedByLogos)
+            verdict[QStringLiteral("listedByLogos")] = true;
+        if (revoked)
+            verdict[QStringLiteral("revoked")] = true;
         if (p.backendTaken)
             verdict[QStringLiteral("backendTaken")] = true;
         if (p.checkFailed)
@@ -488,6 +499,10 @@ QVariantMap summary(const QList<Package>& packages, const QVariantList& trustedK
             row[QStringLiteral("reserved")] = true;
         if (p.official)
             row[QStringLiteral("official")] = true;
+        if (p.official && p.listedByLogos)
+            row[QStringLiteral("listedByLogos")] = true;
+        if (revoked)
+            row[QStringLiteral("revoked")] = true;
         if (p.backendTaken)
             row[QStringLiteral("backendTaken")] = true;
         if (p.checkFailed)

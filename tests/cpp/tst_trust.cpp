@@ -5,6 +5,7 @@
 
 #include "check.h"
 
+#include <logos/installer/LogosNames.h>
 #include <logos/installer/Trust.h>
 
 #include <QFile>
@@ -37,6 +38,12 @@ QVariantMap release(const QString& name, const QString& version, const QString& 
             {QStringLiteral("signer"), QVariantMap{{QStringLiteral("name"), signerName},
                                                    {QStringLiteral("url"), signerUrl}}}};
     }
+    return entry;
+}
+
+QVariantMap listedIn(QVariantMap entry, const QString& origin)
+{
+    entry[QStringLiteral("originRepositoryUrl")] = origin;
     return entry;
 }
 
@@ -241,6 +248,111 @@ TEST(aCatalogueNameNotSignedByLogosBlocksAndSaysSo)
         s.value(QStringLiteral("byName")).toMap().value(QStringLiteral("wallet_ui")).toMap();
     CHECK_EQ(verdict.value(QStringLiteral("official")).toBool(), true);
     CHECK(!verdict.contains(QStringLiteral("reserved")));
+    CHECK(!verdict.contains(QStringLiteral("listedByLogos")));
+}
+
+// Logos's own release, not signed yet, from its catalogue entry to what the
+// dialog shows: worded apart, refused the same, and trusting nobody lets it
+// in. The same release listed by a catalogue Logos's index includes is
+// anyone's under Logos's name.
+TEST(anUnsignedLogosReleaseIsRefusedInItsOwnWords)
+{
+    const QString index = QStringLiteral("https://github.com/logos-co/logos-modules-release");
+    const QString included = QStringLiteral("https://github.com/acme/acme-modules");
+    const OfficialNames names(QStringList{QStringLiteral("wallet_ui")}, index);
+    const auto listedAt = [](const QString& origin) {
+        return fromCatalog(QStringLiteral("wallet_ui"), QStringLiteral("1.0.0"), QStringLiteral("w"),
+                           {listedIn(release(QStringLiteral("wallet_ui"), QStringLiteral("1.0.0"),
+                                             QStringLiteral("w")), origin)}, {});
+    };
+    const auto judged = [&](const Package& listed) {
+        return summary({underLogosNames(listed, names)}, {}, QStringLiteral("wallet_ui"));
+    };
+    CHECK_EQ(listedAt(index).status, Status::Unsigned);
+    const QVariantMap s = judged(listedAt(index));
+    CHECK_EQ(s.value(QStringLiteral("blocked")).toBool(), true);
+    CHECK_EQ(s.value(QStringLiteral("canTrust")).toBool(), false);
+    const QVariantMap row = s.value(QStringLiteral("packages")).toList().value(0).toMap();
+    CHECK_EQ(row.value(QStringLiteral("status")).toString(), QStringLiteral("invalid"));
+    CHECK_EQ(row.value(QStringLiteral("listedByLogos")).toBool(), true);
+    const QVariantMap verdict =
+        s.value(QStringLiteral("byName")).toMap().value(QStringLiteral("wallet_ui")).toMap();
+    CHECK_EQ(verdict.value(QStringLiteral("official")).toBool(), true);
+    CHECK_EQ(verdict.value(QStringLiteral("listedByLogos")).toBool(), true);
+
+    const QVariantMap other = judged(listedAt(included));
+    CHECK_EQ(other.value(QStringLiteral("blocked")).toBool(), true);
+    const QVariantMap otherVerdict =
+        other.value(QStringLiteral("byName")).toMap().value(QStringLiteral("wallet_ui")).toMap();
+    CHECK_EQ(otherVerdict.value(QStringLiteral("official")).toBool(), true);
+    CHECK(!otherVerdict.contains(QStringLiteral("listedByLogos")));
+
+    // Only with `official`: nothing else reads it.
+    Package plain{QStringLiteral("acme_ui"), {}, Status::Unsigned};
+    plain.listedByLogos = true;
+    const QVariantMap p = summary({plain}, {}, QStringLiteral("acme_ui"));
+    CHECK(!p.value(QStringLiteral("byName")).toMap().value(QStringLiteral("acme_ui")).toMap()
+               .contains(QStringLiteral("listedByLogos")));
+}
+
+// Where a release is listed: each catalogue the matching entries come from,
+// an included one's own URL too.
+TEST(aReleaseKnowsTheCataloguesListingIt)
+{
+    const QString logosIndex = QStringLiteral("https://github.com/logos-co/logos-modules-release");
+    const QString included = QStringLiteral("https://github.com/acme/acme-modules");
+    const Package once = fromCatalog(QStringLiteral("app"), QStringLiteral("1.0.0"), QStringLiteral("a"),
+                                     {listedIn(release(QStringLiteral("app"), QStringLiteral("1.0.0"),
+                                                       QStringLiteral("a")), logosIndex)}, {});
+    CHECK_EQ(once.origins, QStringList{logosIndex});
+    QVariantMap same = release(QStringLiteral("app"), QStringLiteral("1.0.0"), QStringLiteral("a"));
+    same[QStringLiteral("sha256")] = QStringLiteral("f00d");
+    const Package twice = fromCatalog(QStringLiteral("app"), QStringLiteral("1.0.0"), QStringLiteral("a"),
+                                      {listedIn(same, included), listedIn(same, logosIndex)}, {});
+    CHECK_EQ(twice.status, Status::Unsigned);
+    CHECK_EQ(twice.origins, (QStringList{included, logosIndex}));
+    const Package unlisted = fromCatalog(QStringLiteral("app"), QStringLiteral("1.0.0"), QStringLiteral("a"),
+                                         {release(QStringLiteral("app"), QStringLiteral("1.0.0"),
+                                                  QStringLiteral("a"))}, {});
+    CHECK(unlisted.origins.isEmpty());
+}
+
+// Only the entries that are the release judged say where it is listed:
+// Logos's other version, its entry with no file to fetch, or one under the
+// same root hash as another version lend another catalogue's release none of
+// Logos's words. Listed by another catalogue as well, it isn't only Logos's.
+TEST(onlyTheReleaseJudgedSaysWhereItIsListed)
+{
+    const QString index = QStringLiteral("https://github.com/logos-co/logos-modules-release");
+    const QString included = QStringLiteral("https://github.com/acme/acme-modules");
+    const QString wallet = QStringLiteral("wallet_ui");
+    const OfficialNames names(QStringList{wallet}, index);
+    const auto judged = [&](const QString& version, const QString& rootHash, const QVariantList& versions) {
+        return underLogosNames(fromCatalog(wallet, version, rootHash, versions, {}), names);
+    };
+    const QVariantMap logosOlder = listedIn(release(wallet, QStringLiteral("1.0.0"), QStringLiteral("a")), index);
+    const QVariantMap acmeNewer = listedIn(release(wallet, QStringLiteral("1.0.1"), QStringLiteral("b")), included);
+
+    const Package newer = judged(QStringLiteral("1.0.1"), QStringLiteral("b"), {logosOlder, acmeNewer});
+    CHECK_EQ(newer.status, Status::Invalid);
+    CHECK_EQ(newer.origins, QStringList{included});
+    CHECK(newer.official && !newer.listedByLogos);
+    CHECK(judged(QStringLiteral("1.0.0"), QStringLiteral("a"), {logosOlder, acmeNewer}).listedByLogos);
+
+    QVariantMap noFile = listedIn(release(wallet, QStringLiteral("1.0.1"), QStringLiteral("b")), index);
+    noFile[QStringLiteral("sourceAvailable")] = false;
+    const Package unavailable = judged(QStringLiteral("1.0.1"), QStringLiteral("b"), {noFile, acmeNewer});
+    CHECK_EQ(unavailable.origins, QStringList{included});
+    CHECK(unavailable.official && !unavailable.listedByLogos);
+
+    const QVariantMap sameHash = listedIn(release(wallet, QStringLiteral("1.0.0"), QStringLiteral("b")), index);
+    CHECK(!judged(QStringLiteral("1.0.1"), QStringLiteral("b"), {sameHash, acmeNewer}).listedByLogos);
+
+    const QVariantMap logosSame = listedIn(release(wallet, QStringLiteral("1.0.1"), QStringLiteral("b")), index);
+    const Package both = judged(QStringLiteral("1.0.1"), QStringLiteral("b"), {logosSame, acmeNewer});
+    CHECK_EQ(both.status, Status::Invalid);
+    CHECK_EQ(both.origins, (QStringList{index, included}));
+    CHECK(both.official && !both.listedByLogos);
 }
 
 // Nothing to decide, but each row still says who signed it: before, a
@@ -557,6 +669,18 @@ TEST(theOldLogosKeyIsRevoked)
     const QVariantMap s = summary({{QStringLiteral("app"), {}, Status::Trusted, revoked}}, holdsRevoked,
                                   QStringLiteral("app"));
     CHECK_EQ(s.value(QStringLiteral("blocked")).toBool(), true);
+    // Said as what it is, not as a damaged file, installed or not.
+    const auto verdictOf = [](const QVariantMap& summary) {
+        return summary.value(QStringLiteral("byName")).toMap().value(QStringLiteral("app")).toMap();
+    };
+    CHECK_EQ(verdictOf(s).value(QStringLiteral("revoked")).toBool(), true);
+    CHECK_EQ(s.value(QStringLiteral("packages")).toList().value(0).toMap()
+                 .value(QStringLiteral("revoked")).toBool(), true);
+    Package installed{QStringLiteral("app"), {}, Status::Untrusted, revoked};
+    installed.installed = true;
+    CHECK_EQ(verdictOf(summary({installed}, {})).value(QStringLiteral("revoked")).toBool(), true);
+    CHECK(!verdictOf(summary({{QStringLiteral("app"), {}, Status::Untrusted, kOtherDid}}, {}))
+               .contains(QStringLiteral("revoked")));
 }
 
 // Logos's name is taken even when Logos has no key left to sign with:

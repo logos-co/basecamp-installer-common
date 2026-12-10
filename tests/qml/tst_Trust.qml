@@ -35,6 +35,8 @@ TestCase {
         compare(Trust.description({ status: "unknown", installed: true }),
                 "Already installed; couldn't check who signed it")
         compare(Trust.tone({ status: "trusted", installed: true }), "muted")
+        compare(Trust.description({ status: "invalid", revoked: true, installed: true }),
+                "Already installed, signed with an old Logos key that's no longer valid")
     }
 
     // Basecamp's own rules come first: they decide even a trusted signer.
@@ -44,9 +46,18 @@ TestCase {
         compare(Trust.description({ status: "invalid", reserved: true }),
                 "Comes with Basecamp, so only Logos can update it")
         compare(Trust.description({ status: "invalid", official: true }),
-                "Uses the name of a Logos package that can only be published by Logos")
+                "Uses the name of a Logos package but isn't signed by Logos")
         compare(Trust.tone({ status: "trusted", publisher: "Acme", official: true }), "danger")
         verify(!Trust.isCheck({ status: "invalid", official: true }))
+        // Logos's own release, not signed yet: other words, the same red mark.
+        const listed = { status: "invalid", official: true, listedByLogos: true }
+        compare(Trust.description(listed), "In Logos's catalogue, but Logos hasn't signed this release yet")
+        compare(Trust.tone(listed), "danger")
+        verify(!Trust.isCheck(listed))
+        // Signed with Logos's revoked key: not a damaged file.
+        compare(Trust.description({ status: "invalid", revoked: true }),
+                "Signed with an old Logos key that's no longer valid")
+        compare(Trust.tone({ status: "invalid", revoked: true }), "danger")
         // A check that didn't answer is not a damaged file.
         compare(Trust.description({ status: "invalid", checkFailed: true }),
                 "Couldn't check who signed it. Try again")

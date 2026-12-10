@@ -113,4 +113,50 @@ TEST(a_package_under_logoss_names_says_why_it_is_refused) {
     CHECK_EQ(logos.status, Status::Trusted);
 }
 
+// Unsigned and listed in Logos's own index: Logos's release, not signed yet.
+// Refused all the same; only its words differ. Listed elsewhere, an included
+// catalogue too, or signed by another, it is anyone's under Logos's name.
+TEST(an_unsigned_release_in_logoss_own_index_is_still_refused) {
+    const QString index = QStringLiteral("https://github.com/logos-co/logos-modules-release");
+    const QString included = QStringLiteral("https://github.com/acme/acme-modules");
+    const OfficialNames names(kWallet.names, index);
+    const auto unsignedFrom = [](QStringList origins) {
+        Package p = signedBy(QStringLiteral("wallet_ui"), QString(), Status::Unsigned);
+        p.origins = std::move(origins);
+        return p;
+    };
+
+    const Package listed = underLogosNames(unsignedFrom({index}), names);
+    CHECK_EQ(listed.status, Status::Invalid);
+    CHECK(listed.official);
+    CHECK(listed.listedByLogos);
+    // Listed by another catalogue too, it isn't only Logos's.
+    CHECK(!underLogosNames(unsignedFrom({included, index}), names).listedByLogos);
+
+    const Package fromIncluded = underLogosNames(unsignedFrom({included}), names);
+    CHECK_EQ(fromIncluded.status, Status::Invalid);
+    CHECK(fromIncluded.official && !fromIncluded.listedByLogos);
+    CHECK(!underLogosNames(unsignedFrom({}), names).listedByLogos);
+    // Without Logos's catalogue in the list, nothing is listed in it.
+    const Package noIndex = underLogosNames(unsignedFrom({index}), kWallet);
+    CHECK(noIndex.official && !noIndex.listedByLogos);
+
+    Package signedByOther = signedBy(QStringLiteral("wallet_ui"), kOtherDid);
+    signedByOther.origins = {index};
+    const Package other = underLogosNames(signedByOther, names);
+    CHECK_EQ(other.status, Status::Invalid);
+    CHECK(other.official && !other.listedByLogos);
+
+    Package unchecked = signedBy(QStringLiteral("wallet_ui"), kOtherDid, Status::Unknown);
+    unchecked.origins = {index};
+    const Package failed = underLogosNames(unchecked, names);
+    CHECK(failed.checkFailed && !failed.listedByLogos);
+
+    Package logosSigned = signedBy(QStringLiteral("wallet_ui"), logosDid(), Status::Trusted);
+    logosSigned.origins = {index};
+    const Package logos = underLogosNames(logosSigned, names);
+    CHECK_EQ(logos.status, Status::Trusted);
+    CHECK(!logos.official && !logos.listedByLogos);
+}
+
 CHECK_MAIN()
