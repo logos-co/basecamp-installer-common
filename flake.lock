@@ -3,17 +3,17 @@
     "intents-module": {
       "flake": false,
       "locked": {
-        "lastModified": 1796872527,
-        "narHash": "sha256-zw6zqvAql1XMFUFfc9JbdoeNTHkAM7gG+KigMrreo1Y=",
+        "lastModified": 1796883135,
+        "narHash": "sha256-KwelAHRVx+K6Y/C/ijmWL6d0+rY39UVXxIDc9XiR3/U=",
         "ref": "bc-fixes/presenter-settings",
-        "rev": "ea836d0171d58e58b6b9075b13db9359b477c5f5",
-        "revCount": 51,
+        "rev": "0859c57bafb6affcf38054052be7a8a54dc525bd",
+        "revCount": 52,
         "type": "git",
         "url": "file:///Volumes/lcn-apfs/bc-fixes/intents-module"
       },
       "original": {
         "ref": "bc-fixes/presenter-settings",
-        "rev": "ea836d0171d58e58b6b9075b13db9359b477c5f5",
+        "rev": "0859c57bafb6affcf38054052be7a8a54dc525bd",
         "type": "git",
         "url": "file:///Volumes/lcn-apfs/bc-fixes/intents-module"
       }

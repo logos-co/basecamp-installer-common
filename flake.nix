@@ -23,7 +23,7 @@
     # intents_module's contract and configuration, from its own repository (basecamp-fixes,
     # bc-fixes/presenter-settings). LOCAL PIN: re-pin when it is pushed, and when G1039 moves it.
     intents-module = {
-      url = "git+file:///Volumes/lcn-apfs/bc-fixes/intents-module?ref=bc-fixes/presenter-settings&rev=ea836d0171d58e58b6b9075b13db9359b477c5f5";
+      url = "git+file:///Volumes/lcn-apfs/bc-fixes/intents-module?ref=bc-fixes/presenter-settings&rev=0859c57bafb6affcf38054052be7a8a54dc525bd";
       flake = false;
     };
   };
