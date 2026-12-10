@@ -270,6 +270,7 @@ struct Rc {
     std::uint64_t validity;               // 0: routes without `expires_at`
     std::atomic<int> establish_code{LOGOS_OK};
     std::atomic<int> renew_code{LOGOS_OK};
+    std::atomic<int> subscribe_code{LOGOS_OK};  // a status every handle's `subscribe` is refused with
     std::atomic<int> establishes{0};
     std::atomic<int> renews{0};
     std::atomic<int> closes{0};
@@ -424,6 +425,9 @@ struct Rc {
                 std::lock_guard<std::mutex> lock(m.mu);
                 if (m.ended) return answer_code(LOGOS_ERR_TRANSPORT);
                 if (m.code.load() != LOGOS_OK) return answer_code(static_cast<logos_error_code_t>(m.code.load()));
+                if (m.rc != nullptr && m.rc->subscribe_code.load() != LOGOS_OK) {
+                    return answer_code(static_cast<logos_error_code_t>(m.rc->subscribe_code.load()));
+                }
                 *out = m.next_sub++;
                 m.subs.emplace(*out, Handle::Sub{event, h, ud});
                 return answer_ok();
