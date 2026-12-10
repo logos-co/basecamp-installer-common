@@ -130,7 +130,8 @@ TEST(an_unsigned_release_in_logoss_own_index_is_still_refused) {
     CHECK_EQ(listed.status, Status::Invalid);
     CHECK(listed.official);
     CHECK(listed.listedByLogos);
-    CHECK(underLogosNames(unsignedFrom({included, index}), names).listedByLogos);
+    // Listed by another catalogue too, it isn't only Logos's.
+    CHECK(!underLogosNames(unsignedFrom({included, index}), names).listedByLogos);
 
     const Package fromIncluded = underLogosNames(unsignedFrom({included}), names);
     CHECK_EQ(fromIncluded.status, Status::Invalid);

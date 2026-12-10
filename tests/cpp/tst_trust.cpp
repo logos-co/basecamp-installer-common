@@ -317,6 +317,44 @@ TEST(aReleaseKnowsTheCataloguesListingIt)
     CHECK(unlisted.origins.isEmpty());
 }
 
+// Only the entries that are the release judged say where it is listed:
+// Logos's other version, its entry with no file to fetch, or one under the
+// same root hash as another version lend another catalogue's release none of
+// Logos's words. Listed by another catalogue as well, it isn't only Logos's.
+TEST(onlyTheReleaseJudgedSaysWhereItIsListed)
+{
+    const QString index = QStringLiteral("https://github.com/logos-co/logos-modules-release");
+    const QString included = QStringLiteral("https://github.com/acme/acme-modules");
+    const QString wallet = QStringLiteral("wallet_ui");
+    const OfficialNames names(QStringList{wallet}, index);
+    const auto judged = [&](const QString& version, const QString& rootHash, const QVariantList& versions) {
+        return underLogosNames(fromCatalog(wallet, version, rootHash, versions, {}), names);
+    };
+    const QVariantMap logosOlder = listedIn(release(wallet, QStringLiteral("1.0.0"), QStringLiteral("a")), index);
+    const QVariantMap acmeNewer = listedIn(release(wallet, QStringLiteral("1.0.1"), QStringLiteral("b")), included);
+
+    const Package newer = judged(QStringLiteral("1.0.1"), QStringLiteral("b"), {logosOlder, acmeNewer});
+    CHECK_EQ(newer.status, Status::Invalid);
+    CHECK_EQ(newer.origins, QStringList{included});
+    CHECK(newer.official && !newer.listedByLogos);
+    CHECK(judged(QStringLiteral("1.0.0"), QStringLiteral("a"), {logosOlder, acmeNewer}).listedByLogos);
+
+    QVariantMap noFile = listedIn(release(wallet, QStringLiteral("1.0.1"), QStringLiteral("b")), index);
+    noFile[QStringLiteral("sourceAvailable")] = false;
+    const Package unavailable = judged(QStringLiteral("1.0.1"), QStringLiteral("b"), {noFile, acmeNewer});
+    CHECK_EQ(unavailable.origins, QStringList{included});
+    CHECK(unavailable.official && !unavailable.listedByLogos);
+
+    const QVariantMap sameHash = listedIn(release(wallet, QStringLiteral("1.0.0"), QStringLiteral("b")), index);
+    CHECK(!judged(QStringLiteral("1.0.1"), QStringLiteral("b"), {sameHash, acmeNewer}).listedByLogos);
+
+    const QVariantMap logosSame = listedIn(release(wallet, QStringLiteral("1.0.1"), QStringLiteral("b")), index);
+    const Package both = judged(QStringLiteral("1.0.1"), QStringLiteral("b"), {logosSame, acmeNewer});
+    CHECK_EQ(both.status, Status::Invalid);
+    CHECK_EQ(both.origins, (QStringList{index, included}));
+    CHECK(both.official && !both.listedByLogos);
+}
+
 // Nothing to decide, but each row still says who signed it: before, a
 // fully trusted install showed nothing at all.
 TEST(aFullyTrustedInstallAsksNothingButSaysWhoSignedIt)

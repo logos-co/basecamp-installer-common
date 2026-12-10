@@ -55,7 +55,7 @@ struct Package {
     bool builtIn = false;      // one of Basecamp's own apps, whoever signed it: Invalid
     bool reserved = false;     // ships with Basecamp, and not signed by Logos: Invalid
     bool official = false;     // a name in Logos's catalogue, and not signed by Logos: Invalid
-    bool listedByLogos = false; // official, unsigned and in Logos's own index: only the words differ
+    bool listedByLogos = false; // official, unsigned and only in Logos's own index: only the words differ
     bool backendTaken = false; // an app whose `<name>_backend` another installed package has: Invalid
     bool checkFailed = false;  // its signature check didn't answer: Invalid, nothing to go on
     QString replacesSignedBy{};  // the key that signed the copy it replaces, when another signs it

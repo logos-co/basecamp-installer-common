@@ -52,7 +52,7 @@ bool takesLogosName(const Package& package, const OfficialNames& official, const
 // `package`, which only Logos may publish and Logos didn't sign: Invalid, and
 // why -- a revoked key says so itself (summary()), nobody could tell who signed
 // it (`checkFailed`), or its name is Logos's (`official`). Unsigned and listed
-// in Logos's own index (`logosIndex`, among its `origins`), it is
+// only in Logos's own index (`logosIndex`, its only `origins`), it is
 // `listedByLogos` too: the same verdict, in calmer words.
 Package onlyLogos(Package package, const LogosKeys& logos = logosKeys(), const QString& logosIndex = {});
 

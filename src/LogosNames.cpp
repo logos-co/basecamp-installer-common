@@ -48,7 +48,7 @@ Package onlyLogos(Package package, const LogosKeys& logos, const QString& logosI
     }
     package.official = true;
     package.listedByLogos = was == Status::Unsigned && !logosIndex.isEmpty()
-                            && package.origins.contains(logosIndex);
+                            && package.origins == QStringList{logosIndex};
     return package;
 }
 
