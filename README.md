@@ -131,7 +131,12 @@ removed leaves neither, and what installed before it stays installed.
 A `PackageModules` read whose call failed answers `read` false: the list stays
 as it was, and `CatalogClient` says what it couldn't read (`loadFailed()`,
 `loadError()`). Logos's names that couldn't be read keep the last ones and
-don't fail the load.
+don't fail the load. Until a first load has read everything, a load that
+failed loads again by itself, three times at most, after 1, 2 and 4 s
+(`setRetryDelays()`), as package_downloader can refuse the first calls at
+startup; the failure stays shown meanwhile, and after the third it waits
+for Try again (`refresh()`), which starts the three over. Once a list is
+shown, a failed load keeps it, with no retry.
 
 The category list has no "All": each app adds its own.
 

@@ -14,11 +14,21 @@
 namespace logos::installer {
 
 CatalogClient::CatalogClient(PackageModules* modules, PackageModel* model, QObject* parent)
-    : QObject(parent), m_modules(modules), m_model(model), m_debounce(new QTimer(this))
+    : QObject(parent), m_modules(modules), m_model(model), m_debounce(new QTimer(this)),
+      m_retry(new QTimer(this))
 {
     m_debounce->setSingleShot(true);
     m_debounce->setInterval(150);
-    connect(m_debounce, &QTimer::timeout, this, &CatalogClient::reload);
+    connect(m_debounce, &QTimer::timeout, this, [this] { reload(); });
+    // As load() does, the downloader's start too: it may have been refused.
+    m_retry->setSingleShot(true);
+    connect(m_retry, &QTimer::timeout, this, [this] {
+        whenStarted([this] {
+            readDownloadSource();
+            readStorageState();
+            reload(true);
+        });
+    });
 }
 
 void CatalogClient::setDebounceInterval(int ms)
@@ -58,6 +68,9 @@ void CatalogClient::load()
 
 void CatalogClient::refresh()
 {
+    m_retry->stop();
+    // The person asked: if this fails too, the waits start again.
+    m_retries = 0;
     setLoading(true);
     QPointer<CatalogClient> self(this);
     whenStarted([self] {
@@ -93,21 +106,23 @@ void CatalogClient::onSubscriptionArmed()
     readStorageState();
 }
 
-void CatalogClient::reload()
+void CatalogClient::reload(bool quietly)
 {
     m_debounce->stop();
+    m_retry->stop();
     const int generation = ++m_generation;
-    setLoading(true);
+    if (!quietly) setLoading(true);
     QPointer<CatalogClient> self(this);
     const auto current = [self, generation] { return self && self->m_generation == generation; };
 
     // A read that failed keeps what was shown: a module that didn't answer
-    // is not an empty catalog.
+    // is not an empty catalog. With nothing shown yet, it loads again later.
     const auto failed = [self, current](const char* what) {
         if (!current()) return;
         qWarning() << "CatalogClient: could not read" << what << "- keeping the last list";
         self->m_loadError = QString::fromLatin1(what);
         self->setLoading(false);
+        if (!self->m_hasLoaded) self->retryLater();
         emit self->loadFailed();
     };
 
@@ -157,6 +172,18 @@ void CatalogClient::reload()
             });
         });
     });
+}
+
+void CatalogClient::retryLater()
+{
+    if (m_retryDelaysMs.isEmpty()) return;
+    if (m_retries >= m_retryDelaysMs.size()) {
+        qInfo() << "CatalogClient: nothing loaded after" << m_retries << "more tries - waiting for Try again";
+        return;
+    }
+    const int ms = m_retryDelaysMs.at(m_retries++);
+    qInfo() << "CatalogClient: nothing loaded yet - loading again in" << ms << "ms";
+    m_retry->start(ms);
 }
 
 void CatalogClient::applyRepositories(const QVariantList& repositories)
