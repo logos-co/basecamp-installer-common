@@ -584,8 +584,24 @@ void testRequests() {
     CHECK(!req.requestInstall("delivery-demo", "1.0.0",
                               PackageSourceSpec{.kind = "lgx", .storage = "https", .object = bytesOf("file:///tmp/x.lgx")}));
     CHECK(!req.requestInstall("delivery-demo", "1.0.0", PackageSourceSpec{.kind = "nix", .flake_ref = "github:x/y"}));
+    CHECK(!req.requestInstall("delivery-demo", "1.0.0",
+                              PackageSourceSpec{.kind = "lgx", .storage = "logos-storage",
+                                                .object = bytesOf("/nix/store/0000-x/x.lgx")}));
     CHECK(intents.installs.size() == 2);
     CHECK(pm.inspections == before);
+
+    // [Fable F4] A read with a view's source asks the same: nothing is inspected for a file.
+    for (const auto& bad : {PackageSourceSpec{.kind = "lgx", .storage = "local", .object = bytesOf("x.lgx")},
+                            PackageSourceSpec{.kind = "lgx", .storage = "https", .object = bytesOf("file:///tmp/x.lgx")},
+                            PackageSourceSpec{.kind = "lgx", .storage = "logos-storage",
+                                              .object = bytesOf("/nix/store/0000-x/x.lgx")},
+                            PackageSourceSpec{.kind = "nix", .flake_ref = "github:x/y"}}) {
+        auto v = req.verifyPackage("delivery-demo", "1.0.0", bad);
+        CHECK(!v && v.error().code == logos::sdk::ErrorCode::InvalidParams);
+    }
+    CHECK(pm.inspections == before);
+    CHECK(req.verifyPackage("delivery-demo", "1.0.0", addr).has_value());
+    CHECK(pm.inspections == before + 1);
 
     // Upgrade: `confirm_upgrade` with what the target adds over the installed version.
     InstalledPackageInput old;

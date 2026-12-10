@@ -488,12 +488,17 @@ void CatalogClient::applyProgress(const InstallProgress& progress) {
 
 // ── PackageRequester ────────────────────────────────────────────────────────
 
+// [Fable condition 4; G1045] A backend's own check, before anything is asked or read. The binding named
+// `local` is managed mode's name for the store on this machine; a deployment names its bindings, so the guard
+// that counts is the shell's. This one refuses what is plainly a file: that binding, a `file:` URL, a Nix store
+// path.
 std::string addressRefusal(const PackageSourceSpec& source) {
     if (source.kind != "lgx") return "only an lgx source can be requested";
     if (source.storage.empty() || source.object.empty()) return "an lgx source names its storage and object";
     if (source.storage == "local") return "a source is an address, never a file on this machine";
     const std::string_view object(reinterpret_cast<const char*>(source.object.data()), source.object.size());
     if (object.starts_with("file:")) return "a source is an address, never a file on this machine";
+    if (object.starts_with("/nix/store/")) return "a source is an address, never a file on this machine";
     return {};
 }
 
@@ -514,6 +519,10 @@ Result<ConsentPresentation> PackageRequester::verifyPackage(std::string_view pac
                                                             std::string_view version,
                                                             const std::optional<PackageSourceSpec>& source,
                                                             std::string_view from_version) {
+    // [Fable F4] A view's source is checked here too, before the inspection reads it.
+    if (source) {
+        if (auto why = addressRefusal(*source); !why.empty()) return unexpected(Failure(ErrorCode::InvalidParams, why));
+    }
     if (!pm_) return unexpected(notReadyErr("logos_package_manager is not connected"));
     auto insp = pm_->inspectPackage(package_name, version, source);
     if (!insp) return unexpected(insp.error());

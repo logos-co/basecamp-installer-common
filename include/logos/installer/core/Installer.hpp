@@ -306,7 +306,8 @@ public:
 
     void setTrustDocument(const trust::TrustDocument* doc) noexcept { trust_doc_ = doc; }
 
-    // Inspects a package (a read) and builds its `[BC-C5]` ConsentPresentation.
+    // Inspects a package (a read) and builds its `[BC-C5]` ConsentPresentation. A source is refused as a
+    // request's is (`addressRefusal`), before anything is read.
     logos::sdk::Result<ConsentPresentation> verifyPackage(
         std::string_view package_name,
         std::string_view version,
@@ -361,7 +362,9 @@ private:
     std::map<std::string, Held> held_;  // by handle
 };
 
-// Why an address is not a source a backend may request: empty when it is one.
+// Why an address is not a source a backend may request or inspect: empty when it is one. Refuses a source
+// that is not `lgx`, half an address, the binding named `local` (managed mode's name; the shell's guard is
+// the one that counts), a `file:` URL and a Nix store path.
 std::string addressRefusal(const PackageSourceSpec& source);
 
 }  // namespace logos::installer
