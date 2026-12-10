@@ -38,19 +38,24 @@ bool takesLogosName(const Package& package, const OfficialNames& official, const
     return official.holds(package.name) || official.holds(package.name + QStringLiteral("_backend"));
 }
 
-Package onlyLogos(Package package, const LogosKeys& logos)
+Package onlyLogos(Package package, const LogosKeys& logos, const QString& logosIndex)
 {
     const Status was = std::exchange(package.status, Status::Invalid);
     if (logos.revoked.contains(package.did)) return package;
-    if (was == Status::Unknown) package.checkFailed = true;
-    else package.official = true;
+    if (was == Status::Unknown) {
+        package.checkFailed = true;
+        return package;
+    }
+    package.official = true;
+    package.listedByLogos = was == Status::Unsigned && !logosIndex.isEmpty()
+                            && package.origins.contains(logosIndex);
     return package;
 }
 
 Package underLogosNames(Package package, const OfficialNames& official, const LogosKeys& logos)
 {
     if (!takesLogosName(package, official, logos)) return package;
-    return onlyLogos(std::move(package), logos);
+    return onlyLogos(std::move(package), logos, official.indexUrl);
 }
 
 } // namespace logos::trust
