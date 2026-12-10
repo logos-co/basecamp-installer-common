@@ -4,8 +4,9 @@
 // Each client opens its own route with the generated client's `route_request()` (the contract's root and
 // `logos.schema_response`, nothing typed in), an `access` list naming only the methods and events it uses
 // [SPEC RUNTIME l.2926-2933], and the provider it was given. Responses are decoded into the generated
-// types (M11). A call is made once more on a new route only when it did not run (G348). Route lease
-// renewal is left to the SDK's `RouteLease`.
+// types (M11). Each route is held by the SDK's lease (`RouteLease`, logos-sdk-common docs/ROUTE-LEASE.md):
+// renewed ahead of its expiry or after its handle's end, re-opened after the route's end, and a call made
+// once more, on another handle, only when it never reached the provider (R7: NOT_AUTHORISED, NOT_READY).
 #pragma once
 
 #include <logos/installer/core/Installer.hpp>
@@ -13,6 +14,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -26,6 +28,13 @@ struct RouteClientOptions {
     // provider).
     std::optional<logos::sdk::RouteProviderAddress> provider;
     std::uint64_t timeout_ms = 30000;
+    // [ROUTE-LEASE R6] How often the Package Manager's watch, which only waits, asks its lease whether a
+    // renewal is due: at least once per max(validity / 10, 5 s).
+    std::uint64_t lease_tick_ms = 5000;
+    // For tests: the route set the leases are made on, and the leases' wall clock (R3). Unset: the
+    // instance's Runtime Control (`RouteSet::create`) and the system clock.
+    std::function<logos::sdk::RouteSet()> route_set;
+    logos::sdk::WallClock clock;
 };
 
 // The route requests the clients open, for tests and for the operator's rules: root, schema, access,

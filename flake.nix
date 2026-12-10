@@ -4,9 +4,10 @@
   inputs = {
     # logos-sdk-cpp: generated clients carry their contract root and schema response
     # (`route_request()`, master 30b904e), request keys are 128 random bits (G339), and each client
-    # carries its methods' and events' declaration roots for a route's `access` (master 90b53b9, which
-    # is step12/access-roots af8508c plus a MODULE-KIT line). logos-sdk-common is the one it pins (v0.1.11).
-    logos-sdk-cpp.url = "github:logos-co/logos-sdk-cpp/90b53b91c5430db37a7c944275999b2fb774530c";
+    # carries its methods' and events' declaration roots for a route's `access` (master 90b53b9), and
+    # the route lease (`RouteLease`, master 7b55e84, on logos-sdk-common 3686c61: docs/ROUTE-LEASE.md).
+    # logos-sdk-common is the one it pins.
+    logos-sdk-cpp.url = "github:logos-co/logos-sdk-cpp/7b55e8460867f928dcba8763bdfc63502c25f1cc";
     logos-sdk-common.follows = "logos-sdk-cpp/logos-sdk-common";
     nixpkgs.follows = "logos-sdk-cpp/nixpkgs";
     # The Package Manager's contract (spec App A) and its supporting manifest types, as core mirrors

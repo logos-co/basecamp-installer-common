@@ -182,6 +182,22 @@ if(BASECAMP_INSTALLER_BUILD_TESTS)
     endif()
     add_test(NAME installer_core COMMAND tst_installer_core)
 
+    # The route clients on the SDK's lease, against a Runtime Control whose routes end.
+    add_executable(tst_route_lease tests/cpp/tst_route_lease.cpp)
+    set_target_properties(tst_route_lease PROPERTIES
+        CXX_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON
+    )
+    target_link_libraries(tst_route_lease PRIVATE basecamp_installer_core)
+    target_include_directories(tst_route_lease PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/cpp
+        ${BASECAMP_INSTALLER_CLIENTS_DIR}
+    )
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(tst_route_lease PRIVATE -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
+    endif()
+    add_test(NAME route_lease COMMAND tst_route_lease)
+
     if(BASECAMP_INSTALLER_BUILD_QT)
         add_executable(tst_installer_qt tests/cpp/tst_installer_qt.cpp)
         target_link_libraries(tst_installer_qt PRIVATE basecamp_installer_qt)

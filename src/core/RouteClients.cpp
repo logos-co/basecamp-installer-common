@@ -7,7 +7,6 @@
 #include "intents_module_client.hpp"
 #include "lcn_NS_storage_fetch_client.hpp"
 #include "logos_package_manager_client.hpp"
-#include "route_retry.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -27,14 +26,17 @@ using ::logos::client::LcnNSStorageFetchClient;
 using ::logos::client::LogosPackageManagerClient;
 using ::logos::sdk::ErrorCode;
 using ::logos::sdk::Failure;
+using ::logos::sdk::LeaseOptions;
 using ::logos::sdk::Result;
 using ::logos::sdk::Route;
+using ::logos::sdk::RouteLease;
 using ::logos::sdk::RouteRequest;
 using ::logos::sdk::RouteSet;
 using ::logos::sdk::Services;
 using ::logos::sdk::unexpected;
-using detail::CallAttempt;
-using detail::CallStage;
+
+// How much longer than the call's own timeout a caller waits for its answer.
+constexpr std::uint64_t kWaitSlackMs = 2000;
 
 namespace pm = ::logos::package_manager;
 namespace sf = ::lcn::storage_fetch;
@@ -95,110 +97,42 @@ private:
     std::thread thread_;
 };
 
-// One route to one provider, opened when a call needs it and dropped when it turns suspect.
+// One route to one provider, held by the SDK's lease [ROUTE-LEASE R1-R7]: renewed ahead of its expiry or after its
+// handle's end, re-opened after the route's end. The route set and the lease close with the holder.
 class RouteHolder {
 public:
-    RouteHolder(const Services& services, RouteRequest request)
-        : set_(RouteSet::create(services)), request_(std::move(request)) {}
+    RouteHolder(const Services& services, const RouteRequest& request, const RouteClientOptions& options)
+        : set_(options.route_set ? options.route_set() : RouteSet::create(services)) {
+        LeaseOptions lease_options;
+        lease_options.clock = options.clock;
+        if (auto l = set_.lease(request, std::move(lease_options))) lease_ = std::move(*l);
+    }
     ~RouteHolder() { close(); }
     RouteHolder(const RouteHolder&) = delete;
     RouteHolder& operator=(const RouteHolder&) = delete;
 
-    // Called with the open lock held, right after a new route is in place (to arm subscriptions), and
-    // before a route is let go.
-    std::function<void(const Route&)> on_opened;
-    std::function<void()> on_dropped;
-
-    const RouteRequest& request() const noexcept { return request_; }
+    // Empty when the route set was (no Runtime Control): every use then answers NOT_READY.
+    const RouteLease& lease() const noexcept { return lease_; }
     bool closed() const noexcept { return closed_.load(std::memory_order_acquire); }
     const std::atomic<bool>& closedFlag() const noexcept { return closed_; }
 
-    Result<Route> ensure() {
-        if (closed() || !set_) return unexpected(Failure(ErrorCode::NotReady, "route client is closed"));
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (route_ && alive_ && alive_->load(std::memory_order_acquire)) return *route_;
-        }
-        std::lock_guard<std::mutex> open_lock(open_mu_);
-        if (closed()) return unexpected(Failure(ErrorCode::NotReady, "route client is closed"));
-        std::optional<Route> stale;
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (route_ && alive_ && alive_->load(std::memory_order_acquire)) return *route_;
-            stale = std::move(route_);
-            route_.reset();
-            alive_.reset();
-        }
-        if (stale) {
-            if (on_dropped) on_dropped();
-            stale->release();
-        }
-
-        auto alive = std::make_shared<std::atomic<bool>>(true);
-        auto opened = set_.open_route(request_, [alive](ErrorCode) { alive->store(false, std::memory_order_release); });
-        if (!opened) return unexpected(std::move(opened).error());
-        std::optional<Route> chosen;
-        for (auto& o : opened->routes) {
-            if (!o.route) continue;
-            if (!chosen) {
-                chosen = std::move(*o.route);
-            } else {
-                o.route->release();
-            }
-        }
-        if (!chosen) return unexpected(Failure(ErrorCode::NotReady, "no provider available"));
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            route_ = *chosen;
-            alive_ = std::move(alive);
-        }
-        if (on_opened) on_opened(*chosen);
-        return *chosen;
-    }
-
-    void invalidate(std::uint64_t route_id) noexcept {
-        std::lock_guard<std::mutex> open_lock(open_mu_);
-        std::optional<Route> to_release;
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (!route_ || route_->route_id() != route_id) return;
-            to_release = std::move(route_);
-            route_.reset();
-            alive_.reset();
-        }
-        if (on_dropped) on_dropped();
-        to_release->release();
-    }
-
     void close() noexcept {
         if (closed_.exchange(true, std::memory_order_acq_rel)) return;
-        std::lock_guard<std::mutex> open_lock(open_mu_);
-        std::optional<Route> prev;
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            prev = std::move(route_);
-            route_.reset();
-            alive_.reset();
-        }
-        if (prev && on_dropped) on_dropped();
-        if (prev) prev->release();
+        lease_.close();
         set_.close();
     }
 
 private:
     RouteSet set_;
-    RouteRequest request_;
-    std::mutex mu_;
-    std::mutex open_mu_;
-    std::optional<Route> route_;
-    std::shared_ptr<std::atomic<bool>> alive_;
+    RouteLease lease_;
     std::atomic<bool> closed_{false};
 };
 
-// One attempt of a call on `route`, with where it stopped (route_retry.hpp).
+// One try of a call on `route`: prepared, submitted, and waited for until its timeout and a little more, or until
+// the client closes (then cancelled).
 template <class Resp, class ClientT, class PrepareFn>
-CallAttempt<Resp> runPrepared(const Route& route, const std::atomic<bool>& closed, PrepareFn& prepare,
-                              std::uint64_t timeout_ms, const char* timeout_msg) {
+Result<Resp> runPrepared(const Route& route, const std::atomic<bool>& closed, PrepareFn& prepare,
+                         std::uint64_t timeout_ms, const char* timeout_msg) {
     struct WaitState {
         std::mutex mu;
         std::condition_variable cv;
@@ -216,12 +150,12 @@ CallAttempt<Resp> runPrepared(const Route& route, const std::atomic<bool>& close
         }
         wait->cv.notify_one();
     });
-    if (!prepared) return {CallStage::Unsent, unexpected(std::move(prepared).error())};
+    if (!prepared) return unexpected(std::move(prepared).error());
     if (auto sub = prepared->submit(); !sub) {
         prepared->release();
-        return {CallStage::Unsent, unexpected(std::move(sub).error())};
+        return unexpected(std::move(sub).error());
     }
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms + 2000u);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms + kWaitSlackMs);
     std::unique_lock<std::mutex> lock(wait->mu);
     while (!wait->done) {
         const auto now = std::chrono::steady_clock::now();
@@ -229,29 +163,30 @@ CallAttempt<Resp> runPrepared(const Route& route, const std::atomic<bool>& close
             lock.unlock();
             prepared->cancel();
             prepared->release();
-            return {CallStage::Abandoned, closed.load(std::memory_order_acquire)
-                                              ? unexpected(Failure(ErrorCode::Cancelled, "module shutting down"))
-                                              : unexpected(Failure(ErrorCode::Timeout, timeout_msg))};
+            return closed.load(std::memory_order_acquire)
+                       ? unexpected(Failure(ErrorCode::Cancelled, "module shutting down"))
+                       : unexpected(Failure(ErrorCode::Timeout, timeout_msg));
         }
         wait->cv.wait_until(lock, std::min(deadline, now + std::chrono::milliseconds(50)));
     }
     Result<Resp> out = std::move(wait->result);
     lock.unlock();
     prepared->release();
-    return {CallStage::Completed, std::move(out)};
+    return out;
 }
 
-// A call on the holder's route, made once more on a new route only when it did not run (G348).
+// A call on the holder's lease [ROUTE-LEASE R7]: made once more, on another handle, only when the first try never
+// reached the provider (`retry_is_safe`: NOT_AUTHORISED, NOT_READY). A TRANSPORT_ERROR, TIMEOUT or CANCELLED may come
+// after the provider ran it (RUNTIME l.1271-1272), and a `confirm_*` made twice asks the person twice: never again.
+// The call's wait is its deadline, so the lease hands out no handle with less left (R2, R8).
 template <class Resp, class ClientT, class PrepareFn>
 Result<Resp> callOn(RouteHolder& holder, PrepareFn&& prepare, std::uint64_t timeout_ms, const char* timeout_msg) {
-    return detail::call_with_retry<Resp>([&]() -> CallAttempt<Resp> {
-        auto route = holder.ensure();
-        if (!route) return {CallStage::Unsent, unexpected(std::move(route).error())};
-        const std::uint64_t rid = route->route_id();
-        auto out = runPrepared<Resp, ClientT>(*route, holder.closedFlag(), prepare, timeout_ms, timeout_msg);
-        if (!out.result && detail::route_is_suspect(out.result.error().code)) holder.invalidate(rid);
-        return out;
-    });
+    if (holder.closed()) return unexpected(Failure(ErrorCode::NotReady, "route client is closed"));
+    return holder.lease().call(
+        [&](const Route& route) {
+            return runPrepared<Resp, ClientT>(route, holder.closedFlag(), prepare, timeout_ms, timeout_msg);
+        },
+        timeout_ms + kWaitSlackMs);
 }
 
 }  // namespace
@@ -306,8 +241,8 @@ RouteRequest intentsRequestRoute(const RouteClientOptions& options, bool with_in
 struct RoutePackageManagerClient::Impl {
     Impl(const Services& services, RouteClientOptions opts)
         : options(std::move(opts)),
-          reads(services, packageManagerReadRoute(options)),
-          watch_route(services, packageManagerReadRoute(options)) {}
+          reads(services, packageManagerReadRoute(options), options),
+          watch_route(services, packageManagerReadRoute(options), options) {}
 
     RouteClientOptions options;
     RouteHolder reads;
@@ -336,17 +271,32 @@ struct RoutePackageManagerClient::Impl {
         return watch_cv.wait_for(lock, d, [this] { return watch_stop; });
     }
 
+    // [ROUTE-LEASE R6] The watch only waits, so nothing else uses its lease: it asks for a renewal itself. Whether
+    // the lease's handle is now another than `rid`: the watch then moves to it before the old one's session ends.
+    bool movedFrom(std::uint64_t rid) {
+        (void)watch_route.lease().renew_if_due();
+        auto current = watch_route.lease().route();
+        return current && current->route_id() != rid;
+    }
+
     // [SPEC PKG l.1744-1745] Keeps one `watch_installed_packages` call pending, with the
-    // `installed_packages_changed_event` subscription on its route, and starts another when it ends.
+    // `installed_packages_changed_event` subscription on its route's handle (the hint is published in the
+    // watch call's own scope), and starts another when it ends, or on the lease's new handle once it renews.
     void watchLoop() {
         auto backoff = std::chrono::milliseconds(1000);
         const auto max_backoff = std::chrono::milliseconds(30000);
+        const auto tick = std::chrono::milliseconds(std::max<std::uint64_t>(options.lease_tick_ms, 1));
+        // [ROUTE-LEASE R7] A handle that refused with NOT_AUTHORISED or NOT_READY: the next try asks the lease for
+        // another one (a renewal, or a new route when the route ended).
+        std::optional<Route> refused;
+        auto retrySafe = [](ErrorCode code) { return ::logos::sdk::retry_is_safe(code); };
         for (;;) {
             {
                 std::lock_guard<std::mutex> lock(watch_mu);
                 if (watch_stop) return;
             }
-            auto route = watch_route.ensure();
+            auto route = refused ? watch_route.lease().route_instead_of(*refused) : watch_route.lease().route();
+            refused.reset();
             if (!route) {
                 if (waitFor(backoff)) return;
                 backoff = std::min(backoff * 2, max_backoff);
@@ -357,7 +307,7 @@ struct RoutePackageManagerClient::Impl {
             auto sub = client.subscribe_installed_packages_changed_event(
                 [this](const pm::Installed_packages_changed_event&) { notifyChanged(); });
             if (!sub) {
-                if (detail::route_is_suspect(sub.error().code)) watch_route.invalidate(rid);
+                if (retrySafe(sub.error().code)) refused = *route;
                 if (waitFor(backoff)) return;
                 backoff = std::min(backoff * 2, max_backoff);
                 continue;
@@ -388,7 +338,7 @@ struct RoutePackageManagerClient::Impl {
             }
             if (start_failure) {
                 (void)sub->unsubscribe();
-                if (detail::route_is_suspect(*start_failure)) watch_route.invalidate(rid);
+                if (retrySafe(*start_failure)) refused = *route;
                 if (waitFor(backoff)) return;
                 backoff = std::min(backoff * 2, max_backoff);
                 continue;
@@ -398,20 +348,27 @@ struct RoutePackageManagerClient::Impl {
             notifyChanged();
             const auto started = std::chrono::steady_clock::now();
             bool stopping = false;
+            bool moved = false;
             {
                 std::unique_lock<std::mutex> lock(watch_mu);
-                watch_cv.wait(lock, [&] { return watch_stop || done->done; });
+                while (!watch_stop && !done->done && !moved) {
+                    if (watch_cv.wait_for(lock, tick, [&] { return watch_stop || done->done; })) break;
+                    lock.unlock();
+                    moved = movedFrom(rid);
+                    lock.lock();
+                }
                 stopping = watch_stop && !done->done;
+                moved = moved && !done->done;
             }
-            if (stopping) {
-                prepared->cancel();
-                prepared->release();
-                (void)sub->unsubscribe();
-                return;
-            }
+            if (stopping || moved) prepared->cancel();
             prepared->release();
             (void)sub->unsubscribe();
-            if (!done->result && detail::route_is_suspect(done->result.error().code)) watch_route.invalidate(rid);
+            if (stopping) return;
+            if (moved) {
+                backoff = std::chrono::milliseconds(1000);
+                continue;  // at once, on the new handle
+            }
+            if (!done->result && retrySafe(done->result.error().code)) refused = *route;
             // A watch that ended at once (a refusal, the per-caller cap) waits longer before the next.
             if (std::chrono::steady_clock::now() - started < std::chrono::seconds(5)) {
                 if (waitFor(backoff)) return;
@@ -548,7 +505,7 @@ FetchFailure fromFetchFailure(const sf::Failure& f) { return FetchFailure{fetchF
 
 struct RouteStorageFetchClient::Impl {
     Impl(const Services& services, RouteClientOptions opts)
-        : options(std::move(opts)), route(services, storageFetchReadRoute(options)) {}
+        : options(std::move(opts)), route(services, storageFetchReadRoute(options), options) {}
     RouteClientOptions options;
     RouteHolder route;
 };
@@ -608,7 +565,7 @@ Result<ReadAnswer> RouteStorageFetchClient::readObject(std::span<const std::uint
 
 struct RouteIntentsClient::Impl {
     Impl(const Services& services, RouteClientOptions opts, bool with_invoke)
-        : options(std::move(opts)), route(services, intentsRequestRoute(options, with_invoke)) {
+        : options(std::move(opts)), route(services, intentsRequestRoute(options, with_invoke), options) {
         poller = std::thread([this] { pollLoop(); });
     }
     ~Impl() { stopPolling(); }

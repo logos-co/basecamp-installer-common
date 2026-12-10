@@ -1,7 +1,8 @@
 // tests/cpp/tst_installer_core.cpp — Comprehensive Qt-free C++20 unit test suite for
 // `basecamp_installer_core` (Trust SLH-DSA-SHA2-192s + BLAKE3-256 + trust.cbor continuity +
 // ICU spoof check + PackageTrust + Approval + InstallProgress + PackageFilter + CborListSource +
-// CatalogClient + PackageRequester + the route clients' requests + typed PM decoding + the G348 retry).
+// CatalogClient + PackageRequester + the route clients' requests + typed PM decoding). The route clients'
+// lease: tst_route_lease.cpp.
 #include <logos/installer/core/Approval.hpp>
 #include <logos/installer/core/Availability.hpp>
 #include <logos/installer/core/Blake3.hpp>
@@ -23,7 +24,6 @@
 #include "lcn_NS_storage_fetch_client.hpp"
 #include "logos_package_manager_client.hpp"
 #include "intent_poll.hpp"
-#include "route_retry.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -914,38 +914,6 @@ void testTypedDecoding() {
     }
 }
 
-// [DECISIONS G348] Scripted attempts: what a route client does with each first outcome.
-int retryAttempts(detail::CallStage stage, logos::sdk::ErrorCode code) {
-    int n = 0;
-    auto r = detail::call_with_retry<int>([&]() -> detail::CallAttempt<int> {
-        ++n;
-        if (n == 1) return {stage, logos::sdk::unexpected(logos::sdk::Failure(code, "scripted"))};
-        return {detail::CallStage::Completed, 7};
-    });
-    CHECK(n == 1 || (r && *r == 7));
-    return n;
-}
-
-void testRetryRule() {
-    std::cout << "[retry] A call is made again only when it did not run (G348)...\n";
-    using detail::CallStage;
-    using logos::sdk::ErrorCode;
-    // Never again once it may have run: a `confirm_install` ending in TRANSPORT_ERROR does not ask twice.
-    CHECK(retryAttempts(CallStage::Completed, ErrorCode::Transport) == 1);
-    CHECK(retryAttempts(CallStage::Completed, ErrorCode::Timeout) == 1);
-    CHECK(retryAttempts(CallStage::Completed, ErrorCode::Cancelled) == 1);
-    CHECK(retryAttempts(CallStage::Completed, ErrorCode::Module) == 1);
-    CHECK(retryAttempts(CallStage::Abandoned, ErrorCode::Timeout) == 1);
-    CHECK(retryAttempts(CallStage::Abandoned, ErrorCode::NotReady) == 1);
-    // Once more on a new route when it did not run.
-    CHECK(retryAttempts(CallStage::Unsent, ErrorCode::NotReady) == 2);
-    CHECK(retryAttempts(CallStage::Unsent, ErrorCode::NotAuthorised) == 2);
-    CHECK(retryAttempts(CallStage::Unsent, ErrorCode::Transport) == 2);
-    CHECK(retryAttempts(CallStage::Completed, ErrorCode::NotReady) == 2);
-    CHECK(retryAttempts(CallStage::Completed, ErrorCode::NotAuthorised) == 2);
-    CHECK(retryAttempts(CallStage::Unsent, ErrorCode::InvalidParams) == 1);
-}
-
 }  // namespace
 
 int main() {
@@ -960,7 +928,6 @@ int main() {
     testRouteRequests();
     testIntentPollSchedule();
     testTypedDecoding();
-    testRetryRule();
 
     if (g_failures != 0) {
         std::cerr << "INSTALLER_CORE_TESTS_FAILED: " << g_failures << " assertion(s)\n";
