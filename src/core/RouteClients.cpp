@@ -3,6 +3,7 @@
 #include <logos/installer/core/RouteClients.hpp>
 
 #include "PmRecords.hpp"
+#include "intent_poll.hpp"
 #include "intents_module_client.hpp"
 #include "lcn_NS_storage_fetch_client.hpp"
 #include "logos_package_manager_client.hpp"
@@ -286,7 +287,9 @@ RouteRequest intentsRequestRoute(const RouteClientOptions& options, bool with_in
                              : C::access({C::method_root_confirm_install, C::method_root_confirm_upgrade,
                                           C::method_root_confirm_uninstall, C::method_root_get_intent_result,
                                           C::method_root_cancel_intent});
-    req.access.subscribe_events = C::access({C::event_root_intent_resolved_event});
+    // No `intent_resolved_event`: a broadcast no rule lets a backend receive. The client asks
+    // (`get_intent_result`, intent_poll.hpp).
+    req.access.subscribe_events = std::vector<std::array<std::uint8_t, 32>>{};
     req.access.publish_events = std::vector<std::array<std::uint8_t, 32>>{};
     return req;
 }
@@ -599,51 +602,72 @@ Result<ReadAnswer> RouteStorageFetchClient::readObject(std::span<const std::uint
 struct RouteIntentsClient::Impl {
     Impl(const Services& services, RouteClientOptions opts, bool with_invoke)
         : options(std::move(opts)), route(services, intentsRequestRoute(options, with_invoke)) {
-        // [intents design.md] Wait for `settled(handle)`, then pull the result with the receipt.
-        route.on_opened = [this](const Route& r) {
-            IntentsModuleClient client(r);
-            auto sub = client.subscribe_intent_resolved_event([this](const ::intents::Intent_resolved_event& ev) {
-                std::string handle = ev.handle;
+        poller = std::thread([this] { pollLoop(); });
+    }
+    ~Impl() { stopPolling(); }
+
+    // [intents design.md] A request's outcome is pulled with its receipt. Each request this client raised
+    // and that is not settled is asked about on the schedule (intent_poll.hpp): `on_check(handle)` runs
+    // on the worker, and the backend calls `getIntentResult`.
+    void watch(const std::string& handle) {
+        {
+            std::lock_guard<std::mutex> lock(poll_mu);
+            schedule.watch(handle, detail::IntentPollSchedule::Clock::now());
+        }
+        poll_cv.notify_all();
+    }
+
+    void forget(std::string_view handle) {
+        std::lock_guard<std::mutex> lock(poll_mu);
+        schedule.forget(std::string(handle));
+    }
+
+    void stopPolling() noexcept {
+        {
+            std::lock_guard<std::mutex> lock(poll_mu);
+            poll_stopping = true;
+        }
+        poll_cv.notify_all();
+        if (poller.joinable() && poller.get_id() != std::this_thread::get_id()) poller.join();
+    }
+
+    void pollLoop() {
+        std::unique_lock<std::mutex> lock(poll_mu);
+        for (;;) {
+            if (poll_stopping) return;
+            const auto next = schedule.next();
+            if (!next) {
+                poll_cv.wait(lock);
+                continue;
+            }
+            poll_cv.wait_until(lock, *next);
+            if (poll_stopping) return;
+            const auto due = schedule.due(detail::IntentPollSchedule::Clock::now());
+            if (due.empty()) continue;
+            lock.unlock();
+            for (const auto& handle : due) {
                 worker.post([this, handle] {
                     std::function<void(const std::string&)> cb;
                     {
-                        std::lock_guard<std::mutex> lock(events_mu);
-                        cb = events.on_settled;
+                        std::lock_guard<std::mutex> l(events_mu);
+                        cb = events.on_check;
                     }
                     if (cb) cb(handle);
                 });
-            });
-            std::lock_guard<std::mutex> lock(events_mu);
-            if (sub) subscription = std::move(*sub);
-            if (armed_before) {
-                worker.post([this] {
-                    std::function<void()> cb;
-                    {
-                        std::lock_guard<std::mutex> l(events_mu);
-                        cb = events.on_rearmed;
-                    }
-                    if (cb) cb();
-                });
             }
-            armed_before = true;
-        };
-        route.on_dropped = [this] {
-            std::optional<::logos::sdk::Subscription> sub;
-            {
-                std::lock_guard<std::mutex> lock(events_mu);
-                sub = std::move(subscription);
-                subscription.reset();
-            }
-            if (sub) (void)sub->unsubscribe();
-        };
+            lock.lock();
+        }
     }
 
     RouteClientOptions options;
     Worker worker;
     std::mutex events_mu;
     Events events;
-    std::optional<::logos::sdk::Subscription> subscription;
-    bool armed_before = false;
+    std::mutex poll_mu;
+    std::condition_variable poll_cv;
+    detail::IntentPollSchedule schedule;  // guarded by poll_mu
+    bool poll_stopping = false;           // guarded by poll_mu
+    std::thread poller;
     RouteHolder route;  // last: closed first, while the members its callbacks use still exist
 
     template <class Resp, class PrepareFn>
@@ -664,6 +688,12 @@ Result<IntentTicket> ticketOf(Result<Resp> r) {
 
 }  // namespace
 
+// A request that is not settled yet is asked about on the schedule.
+Result<IntentTicket> RouteIntentsClient::watched(Result<IntentTicket> ticket) {
+    if (ticket && !ticket->resolved) impl_->watch(ticket->handle);
+    return ticket;
+}
+
 RouteIntentsClient::RouteIntentsClient(const Services& services, RouteClientOptions options, bool with_invoke)
     : impl_(std::make_unique<Impl>(services, std::move(options), with_invoke)) {}
 
@@ -672,6 +702,7 @@ RouteIntentsClient::~RouteIntentsClient() { close(); }
 void RouteIntentsClient::close() noexcept {
     if (!impl_) return;
     impl_->route.close();
+    impl_->stopPolling();
     impl_->worker.stop();
 }
 
@@ -682,35 +713,35 @@ void RouteIntentsClient::setEvents(Events events) {
 
 Result<IntentTicket> RouteIntentsClient::confirmInstall(const InstallRequestFields& fields) {
     const auto req = records::toConfirmInstall(fields);
-    return ticketOf<::intents::Confirm_install_response, ::intents::Confirm_install_response_AR_Map_failure,
+    return watched(ticketOf<::intents::Confirm_install_response, ::intents::Confirm_install_response_AR_Map_failure,
                     ::intents::Confirm_install_response_AR_Map_handle_receipt_state>(
         impl_->call<::intents::Confirm_install_response>(
             [&](IntentsModuleClient& c, std::uint64_t t, auto&& cb) {
                 return c.prepare_confirm_install(req, t, std::forward<decltype(cb)>(cb));
             },
-            "confirm_install timed out"));
+            "confirm_install timed out")));
 }
 
 Result<IntentTicket> RouteIntentsClient::confirmUpgrade(const UpgradeRequestFields& fields) {
     const auto req = records::toConfirmUpgrade(fields);
-    return ticketOf<::intents::Confirm_upgrade_response, ::intents::Confirm_upgrade_response_AR_Map_failure,
+    return watched(ticketOf<::intents::Confirm_upgrade_response, ::intents::Confirm_upgrade_response_AR_Map_failure,
                     ::intents::Confirm_upgrade_response_AR_Map_handle_receipt_state>(
         impl_->call<::intents::Confirm_upgrade_response>(
             [&](IntentsModuleClient& c, std::uint64_t t, auto&& cb) {
                 return c.prepare_confirm_upgrade(req, t, std::forward<decltype(cb)>(cb));
             },
-            "confirm_upgrade timed out"));
+            "confirm_upgrade timed out")));
 }
 
 Result<IntentTicket> RouteIntentsClient::confirmUninstall(const UninstallRequestFields& fields) {
     const auto req = records::toConfirmUninstall(fields);
-    return ticketOf<::intents::Confirm_uninstall_response, ::intents::Confirm_uninstall_response_AR_Map_failure,
+    return watched(ticketOf<::intents::Confirm_uninstall_response, ::intents::Confirm_uninstall_response_AR_Map_failure,
                     ::intents::Confirm_uninstall_response_AR_Map_handle_receipt_state>(
         impl_->call<::intents::Confirm_uninstall_response>(
             [&](IntentsModuleClient& c, std::uint64_t t, auto&& cb) {
                 return c.prepare_confirm_uninstall(req, t, std::forward<decltype(cb)>(cb));
             },
-            "confirm_uninstall timed out"));
+            "confirm_uninstall timed out")));
 }
 
 Result<IntentTicket> RouteIntentsClient::invokeIntent(std::string_view intent,
@@ -720,13 +751,13 @@ Result<IntentTicket> RouteIntentsClient::invokeIntent(std::string_view intent,
     req.intent = std::string(intent);
     if (!params_cbor.empty()) req.params_cbor = std::vector<std::uint8_t>(params_cbor.begin(), params_cbor.end());
     if (!target_provider.empty()) req.target_provider = std::string(target_provider);
-    return ticketOf<::intents::Invoke_intent_response, ::intents::Invoke_intent_response_AR_Map_failure,
+    return watched(ticketOf<::intents::Invoke_intent_response, ::intents::Invoke_intent_response_AR_Map_failure,
                     ::intents::Invoke_intent_response_AR_Map_handle_receipt_state>(
         impl_->call<::intents::Invoke_intent_response>(
             [&](IntentsModuleClient& c, std::uint64_t t, auto&& cb) {
                 return c.prepare_invoke_intent(req, t, std::forward<decltype(cb)>(cb));
             },
-            "invoke_intent timed out"));
+            "invoke_intent timed out")));
 }
 
 Result<IntentOutcomeRecord> RouteIntentsClient::getIntentResult(std::string_view handle, std::string_view receipt) {
@@ -736,12 +767,15 @@ Result<IntentOutcomeRecord> RouteIntentsClient::getIntentResult(std::string_view
             return c.prepare_get_intent_result(req, t, std::forward<decltype(cb)>(cb));
         },
         "get_intent_result timed out");
-    if (!r) return unexpected(std::move(r).error());
+    if (!r) return unexpected(std::move(r).error());  // no answer: asked again on the schedule
     if (const auto* f = std::get_if<::intents::Get_intent_result_response_AR_Map_failure>(&r->arm)) {
+        impl_->forget(handle);
         return unexpected(records::intentsFailure(f->failure));
     }
     const auto& s = std::get<::intents::Get_intent_result_response_AR_Map_state>(r->arm);
-    return records::fromOutcome(s.state, s.outcome);
+    IntentOutcomeRecord outcome = records::fromOutcome(s.state, s.outcome);
+    if (outcome.resolved) impl_->forget(handle);
+    return outcome;
 }
 
 Result<bool> RouteIntentsClient::cancelIntent(std::string_view handle, std::string_view receipt) {
@@ -753,9 +787,12 @@ Result<bool> RouteIntentsClient::cancelIntent(std::string_view handle, std::stri
         "cancel_intent timed out");
     if (!r) return unexpected(std::move(r).error());
     if (const auto* f = std::get_if<::intents::Cancel_intent_response_AR_Map_failure>(&r->arm)) {
+        impl_->forget(handle);
         return unexpected(records::intentsFailure(f->failure));
     }
-    return std::get<::intents::Cancel_intent_response_AR_Map_cancelled>(r->arm).cancelled;
+    const bool cancelled = std::get<::intents::Cancel_intent_response_AR_Map_cancelled>(r->arm).cancelled;
+    if (cancelled) impl_->forget(handle);
+    return cancelled;
 }
 
 }  // namespace logos::installer

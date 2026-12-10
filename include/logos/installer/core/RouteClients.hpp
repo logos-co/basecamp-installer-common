@@ -99,6 +99,8 @@ public:
     void close() noexcept;
 
 private:
+    logos::sdk::Result<IntentTicket> watched(logos::sdk::Result<IntentTicket> ticket);
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

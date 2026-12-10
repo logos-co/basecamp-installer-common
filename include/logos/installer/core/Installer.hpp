@@ -139,8 +139,8 @@ public:
 
 // ── Requests: `intents_module` ──────────────────────────────────────────────
 // A request answers at once with a handle and a receipt; the person decides later. The requester
-// waits for `intent_resolved_event` (handle only) and then pulls the outcome with the receipt
-// (intents_module docs/design.md, "Results are pulled with a receipt").
+// asks about it until it is settled, and pulls the outcome with the receipt (intents_module
+// docs/design.md, "Results are pulled with a receipt"); see `Events` below.
 struct IntentTicket {
     std::string handle;
     std::string receipt;
@@ -205,12 +205,12 @@ public:
                                                                    std::string_view receipt) = 0;
     virtual logos::sdk::Result<bool> cancelIntent(std::string_view handle, std::string_view receipt) = 0;
 
-    // `on_settled(handle)` runs, off the SDK's threads, for each `intent_resolved_event`;
-    // `on_rearmed()` after the event subscription was armed again on a new route, when an event may
-    // have been missed. Either may concern another module's request: the handle decides.
+    // `on_check(handle)` runs, off the SDK's threads, when a request this client raised and that is not
+    // settled is due to be asked about (`getIntentResult`): 1 s after it was raised, 2 s later, then
+    // every 4 s, until intents_module answers about it (settled, a failure, or cancelled). Not
+    // `intent_resolved_event`: a broadcast no rule lets a backend receive (basecamp-fixes, 2026-12-10).
     struct Events {
-        std::function<void(const std::string& handle)> on_settled;
-        std::function<void()> on_rearmed;
+        std::function<void(const std::string& handle)> on_check;
     };
     virtual void setEvents(Events events) = 0;
 };
@@ -338,7 +338,7 @@ public:
     // Pulls the outcome of a request this requester raised, once it settled (`get_intent_result` with
     // the receipt). Answers nothing for another module's handle, or while it is still pending.
     std::optional<SettledRequest> settle(std::string_view handle);
-    // Pulls every pending request's outcome (after `on_rearmed`, when an event may have been missed).
+    // Pulls every pending request's outcome.
     std::vector<SettledRequest> settleAll();
 
     // `cancel_intent` for a request this requester raised.

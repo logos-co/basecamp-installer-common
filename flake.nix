@@ -20,9 +20,15 @@
       url = "github:logos-co/logos-view-module/logos-core-nim";
       inputs.logos-sdk-cpp.follows = "logos-sdk-cpp";
     };
+    # intents_module's contract and configuration, from its own repository (basecamp-fixes,
+    # bc-fixes/presenter-settings). LOCAL PIN: re-pin when it is pushed, and when G1039 moves it.
+    intents-module = {
+      url = "git+file:///Volumes/lcn-apfs/bc-fixes/intents-module?ref=bc-fixes/presenter-settings&rev=ea836d0171d58e58b6b9075b13db9359b477c5f5";
+      flake = false;
+    };
   };
 
-  outputs = { self, nixpkgs, logos-sdk-cpp, logos-sdk-common, logos-core-nim, logos-view-module }:
+  outputs = { self, nixpkgs, logos-sdk-cpp, logos-sdk-common, logos-core-nim, logos-view-module, intents-module }:
     let
       inherit (nixpkgs) lib;
       systems = [ "aarch64-darwin" "x86_64-linux" "aarch64-linux" ];
@@ -42,8 +48,8 @@
           #   - `logos_package_manager`: a system contract (core's PKG App A mirror, with the manifest
           #     types and CFG §9 as supporting documents, as core's own kit is generated).
           #   - `lcn.storage_fetch`: the interface every fetch provider implements (logos-sdk-common).
-          #   - `intents_module`: its contract and configuration at bc-fixes/presenter-settings ea836d0,
-          #     copied unchanged into contracts/external/.
+          #   - `intents_module`: its contract and configuration from its own repository (the
+          #     `intents-module` input), as intents_module's flake describes them.
           clientHeaders = pkgs.runCommand "basecamp-installer-client-headers"
             { nativeBuildInputs = [ lcnCommon logosSdkCpp ]; }
             ''
@@ -62,9 +68,9 @@
               logos-cpp-gen client $out/lcn_NS_storage_fetch.lcnbd --out:$out
 
               lcn-common describe --out:$out \
-                --configuration:${./contracts/external/intents_config.cddl} \
+                --configuration:${intents-module}/contracts/intents_config.cddl \
                 --configuration-root:intents_config.config \
-                ${./contracts/external/intents_module.cddl}
+                ${intents-module}/contracts/intents_module.cddl
               logos-cpp-gen render $out/intents_module.lcnbd --out:$out
               logos-cpp-gen client $out/intents_module.lcnbd --out:$out
 

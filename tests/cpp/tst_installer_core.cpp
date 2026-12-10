@@ -22,6 +22,7 @@
 #include "intents_module_client.hpp"
 #include "lcn_NS_storage_fetch_client.hpp"
 #include "logos_package_manager_client.hpp"
+#include "intent_poll.hpp"
 #include "route_retry.hpp"
 
 #include <algorithm>
@@ -670,7 +671,7 @@ void testRouteRequests() {
     CHECK(sfr.access.publish_events && sfr.access.publish_events->empty());
 
     RouteClientOptions at_intents;
-    at_intents.provider = logos::sdk::RouteProviderAddress{"intents_module", std::nullopt};
+    at_intents.provider = logos::sdk::RouteProviderAddress{"configured_intents", std::nullopt};
     using I = IntentsModuleClient;
     const auto ir = intentsRequestRoute(at_intents, false);
     CHECK(ir.contract_root == I::contract_root);
@@ -684,10 +685,54 @@ void testRouteRequests() {
     CHECK(!has(ir.access.methods, I::method_root_respond_intent));
     CHECK(!has(ir.access.methods, I::method_root_list_pending_intents));
     CHECK(!has(ir.access.methods, I::method_root_register_presenter));
-    CHECK(ir.access.subscribe_events && ir.access.subscribe_events->size() == 1u &&
-          (*ir.access.subscribe_events)[0] == I::event_root_intent_resolved_event);
+    // No `intent_resolved_event` (a broadcast no rule lets a backend receive): the client asks instead.
+    CHECK(ir.access.subscribe_events && ir.access.subscribe_events->empty());
+    CHECK(!has(ir.access.subscribe_events, I::event_root_intent_resolved_event));
+    CHECK(ir.access.publish_events && ir.access.publish_events->empty());
+    CHECK(ir.provider && ir.provider->provider == "configured_intents");
     const auto iri = intentsRequestRoute(at_intents, true);
     CHECK(iri.access.methods && iri.access.methods->size() == 6u && has(iri.access.methods, I::method_root_invoke_intent));
+}
+
+// When the intents client asks again about a request it raised (intent_poll.hpp).
+void testIntentPollSchedule() {
+    std::cout << "[poll] unsettled requests are asked about at 1 s, 2 s later, then every 4 s...\n";
+    using detail::IntentPollSchedule;
+    using std::chrono::milliseconds;
+    const auto t0 = IntentPollSchedule::Clock::time_point{} + std::chrono::hours(1);
+    IntentPollSchedule s;
+    CHECK(!s.next().has_value());
+    CHECK(s.due(t0 + milliseconds(60000)).empty());  // nothing raised: nothing asked, ever
+
+    s.watch("h1", t0);
+    CHECK(s.next() == t0 + milliseconds(1000));
+    CHECK(s.due(t0 + milliseconds(999)).empty());
+    CHECK(s.due(t0 + milliseconds(1000)) == std::vector<std::string>{"h1"});
+    CHECK(s.due(t0 + milliseconds(1000)).empty());  // once per time
+    CHECK(s.next() == t0 + milliseconds(3000));
+    CHECK(s.due(t0 + milliseconds(3000)) == std::vector<std::string>{"h1"});
+    CHECK(s.next() == t0 + milliseconds(7000));
+    CHECK(s.due(t0 + milliseconds(7000)) == std::vector<std::string>{"h1"});
+    CHECK(s.next() == t0 + milliseconds(11000));  // 4 s from here on
+    CHECK(s.due(t0 + milliseconds(11000)) == std::vector<std::string>{"h1"});
+    CHECK(s.next() == t0 + milliseconds(15000));
+
+    // Still asked about after a minute: a person may take that long.
+    auto at = t0 + milliseconds(15000);
+    for (int i = 0; i < 15; ++i, at += milliseconds(4000)) CHECK(s.due(at) == std::vector<std::string>{"h1"});
+
+    // Another request: from 1 s again, both asked about.
+    s.watch("h2", at);
+    CHECK(s.next() == at + milliseconds(1000));
+    CHECK((s.due(at + milliseconds(1000)) == std::vector<std::string>{"h1", "h2"}));
+
+    // An answer about one leaves the other; an answer about the last stops the asking.
+    s.forget("h1");
+    CHECK(s.size() == 1u);
+    CHECK(s.due(at + milliseconds(3000)) == std::vector<std::string>{"h2"});
+    s.forget("h2");
+    CHECK(!s.next().has_value());
+    CHECK(s.due(at + milliseconds(60000)).empty());
 }
 
 void testTypedDecoding() {
@@ -804,6 +849,7 @@ int main() {
     testCatalogReads();
     testRequests();
     testRouteRequests();
+    testIntentPollSchedule();
     testTypedDecoding();
     testRetryRule();
 

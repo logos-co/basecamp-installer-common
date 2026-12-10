@@ -1,5 +1,23 @@
 {
   "nodes": {
+    "intents-module": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1796872527,
+        "narHash": "sha256-zw6zqvAql1XMFUFfc9JbdoeNTHkAM7gG+KigMrreo1Y=",
+        "ref": "bc-fixes/presenter-settings",
+        "rev": "ea836d0171d58e58b6b9075b13db9359b477c5f5",
+        "revCount": 51,
+        "type": "git",
+        "url": "file:///Volumes/lcn-apfs/bc-fixes/intents-module"
+      },
+      "original": {
+        "ref": "bc-fixes/presenter-settings",
+        "rev": "ea836d0171d58e58b6b9075b13db9359b477c5f5",
+        "type": "git",
+        "url": "file:///Volumes/lcn-apfs/bc-fixes/intents-module"
+      }
+    },
     "logos-core-nim": {
       "flake": false,
       "locked": {
@@ -145,6 +163,7 @@
     },
     "root": {
       "inputs": {
+        "intents-module": "intents-module",
         "logos-core-nim": "logos-core-nim",
         "logos-sdk-common": [
           "logos-sdk-cpp",
