@@ -2,16 +2,27 @@
   description = "basecamp-installer-common v2 — Split Qt-free basecamp_installer_core (SLH-DSA-SHA2-192s, BLAKE3-256, ICU spoof check, CborListSource) and Host-Shell basecamp_installer_qt";
 
   inputs = {
-    logos-sdk-cpp.url = "github:logos-co/logos-sdk-cpp/25e33c3eb0cb4cb97b3d798373dee7a791fa68ff";
+    # logos-sdk-cpp: generated clients carry their contract root and schema response
+    # (`route_request()`, master 30b904e), request keys are 128 random bits (G339), and each client
+    # carries its methods' and events' declaration roots for a route's `access` (step12/access-roots).
+    # LOCAL PIN: a clone of sdk-route-lease's step12/access-roots, until it merges into master; then
+    # this becomes the master revision on GitHub. logos-sdk-common is the one it pins (v0.1.11).
+    logos-sdk-cpp.url = "git+file:///Volumes/lcn-apfs/bc-apps/sdk-cpp-roots?ref=step12/access-roots&rev=af8508caa8660205b712a95864ed54c3b17b1dbd";
     logos-sdk-common.follows = "logos-sdk-cpp/logos-sdk-common";
     nixpkgs.follows = "logos-sdk-cpp/nixpkgs";
+    # The Package Manager's contract (spec App A) and its supporting manifest types, as core mirrors
+    # them; only the mirror files are read. The apps pin the same core revision.
+    logos-core-nim = {
+      url = "github:logos-co/logos-core-nim/d8f754ccd553f42e6cd0d87668da932daf3e7cbb";
+      flake = false;
+    };
     logos-view-module = {
       url = "github:logos-co/logos-view-module/logos-core-nim";
       inputs.logos-sdk-cpp.follows = "logos-sdk-cpp";
     };
   };
 
-  outputs = { self, nixpkgs, logos-sdk-cpp, logos-sdk-common, logos-view-module }:
+  outputs = { self, nixpkgs, logos-sdk-cpp, logos-sdk-common, logos-core-nim, logos-view-module }:
     let
       inherit (nixpkgs) lib;
       systems = [ "aarch64-darwin" "x86_64-linux" "aarch64-linux" ];
@@ -23,6 +34,44 @@
           stdenv = if isDarwin then pkgs.llvmPackages_21.stdenv else pkgs.gcc15Stdenv;
           logosSdkCpp = logos-sdk-cpp.packages.${system}.logos-sdk-cpp;
           logosViewModule = logos-view-module.packages.${system}.logos-view-module;
+          lcnCommon = logos-sdk-common.packages.${system}.lcn-common;
+
+          # The clients this library reads and requests through, generated from each provider's
+          # contract as the provider describes it. Each `<Name>Client::route_request()` carries the
+          # contract's root and `logos.schema_response`; nothing here types a root.
+          #   - `logos_package_manager`: a system contract (core's PKG App A mirror, with the manifest
+          #     types and CFG §9 as supporting documents, as core's own kit is generated).
+          #   - `lcn.storage_fetch`: the interface every fetch provider implements (logos-sdk-common).
+          #   - `intents_module`: its contract and configuration at bc-fixes/presenter-settings ea836d0,
+          #     copied unchanged into contracts/external/.
+          clientHeaders = pkgs.runCommand "basecamp-installer-client-headers"
+            { nativeBuildInputs = [ lcnCommon logosSdkCpp ]; }
+            ''
+              set -euo pipefail
+              mkdir -p $out
+
+              lcn-common describe --system --out:$out \
+                --supporting:${logos-core-nim}/spec/mirrors/PKG/4.manifest.cddl \
+                --supporting:${logos-sdk-common}/spec/mirrors/CFG/9.configuration-types.cddl \
+                ${logos-core-nim}/spec/mirrors/PKG/app-a.contract.cddl
+              logos-cpp-gen render $out/logos_package_manager.lcnbd --out:$out
+              logos-cpp-gen client $out/logos_package_manager.lcnbd --out:$out
+
+              lcn-common describe --out:$out ${logos-sdk-common}/logos_sdk_common/contracts/lcn_storage_fetch.cddl
+              logos-cpp-gen render $out/lcn_NS_storage_fetch.lcnbd --out:$out
+              logos-cpp-gen client $out/lcn_NS_storage_fetch.lcnbd --out:$out
+
+              lcn-common describe --out:$out \
+                --configuration:${./contracts/external/intents_config.cddl} \
+                --configuration-root:intents_config.config \
+                ${./contracts/external/intents_module.cddl}
+              logos-cpp-gen render $out/intents_module.lcnbd --out:$out
+              logos-cpp-gen client $out/intents_module.lcnbd --out:$out
+
+              test -s $out/logos_package_manager_client.hpp
+              test -s $out/lcn_NS_storage_fetch_client.hpp
+              test -s $out/intents_module_client.hpp
+            '';
 
           # Static-PIC ICU built with the exact same stdenv so sandboxed `.lgx` backends
           # (`package_manager_ui_backend`, `app_manager_ui_backend`) link ICU statically with
@@ -76,6 +125,7 @@
               "-DCMAKE_PREFIX_PATH=${logosSdkCpp};${logosViewModule}"
               "-DBASECAMP_INSTALLER_BUILD_QT=OFF"
               "-DBASECAMP_INSTALLER_BUILD_TESTS=ON"
+              "-DBASECAMP_INSTALLER_CLIENTS_DIR=${clientHeaders}"
             ];
             doCheck = true;
             checkPhase = ''
@@ -111,6 +161,7 @@
               "-DBASECAMP_ICU_STATIC_DIR=${icuStaticPic}"
               "-DBASECAMP_INSTALLER_BUILD_QT=OFF"
               "-DBASECAMP_INSTALLER_BUILD_TESTS=ON"
+              "-DBASECAMP_INSTALLER_CLIENTS_DIR=${clientHeaders}"
             ];
             doCheck = true;
             checkPhase = ''
@@ -148,6 +199,7 @@
               "-DCMAKE_PREFIX_PATH=${logosSdkCpp};${logosViewModule}"
               "-DBASECAMP_INSTALLER_BUILD_QT=ON"
               "-DBASECAMP_INSTALLER_BUILD_TESTS=ON"
+              "-DBASECAMP_INSTALLER_CLIENTS_DIR=${clientHeaders}"
             ];
             doCheck = true;
             QT_QPA_PLATFORM = "offscreen";
@@ -160,7 +212,7 @@
         in
         {
           packages = {
-            inherit core qt icuStaticPic;
+            inherit core qt icuStaticPic clientHeaders;
             core-static-icu = coreStaticIcu;
             default = qt;
           };

@@ -1,12 +1,13 @@
 // tests/cpp/tst_installer_core.cpp — Comprehensive Qt-free C++20 unit test suite for
 // `basecamp_installer_core` (Trust SLH-DSA-SHA2-192s + BLAKE3-256 + trust.cbor continuity +
 // ICU spoof check + PackageTrust + Approval + InstallProgress + PackageFilter + CborListSource +
-// CatalogClient + Installer).
+// CatalogClient + PackageRequester + the route clients' requests + typed PM decoding + the G348 retry).
 #include <logos/installer/core/Approval.hpp>
 #include <logos/installer/core/Availability.hpp>
 #include <logos/installer/core/Blake3.hpp>
 #include <logos/installer/core/InstallProgress.hpp>
 #include <logos/installer/core/Installer.hpp>
+#include <logos/installer/core/RouteClients.hpp>
 #include <logos/installer/core/PackageFilter.hpp>
 #include <logos/installer/core/PackageRows.hpp>
 #include <logos/installer/core/PackageTrust.hpp>
@@ -17,8 +18,17 @@
 #include <logos/installer/core/Types.hpp>
 #include <logos/view/cbor_list_source.hpp>
 
+#include "PmRecords.hpp"
+#include "intents_module_client.hpp"
+#include "lcn_NS_storage_fetch_client.hpp"
+#include "logos_package_manager_client.hpp"
+#include "route_retry.hpp"
+
+#include <algorithm>
 #include <cstdlib>
 #include <iostream>
+#include <map>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -373,15 +383,16 @@ public:
     std::vector<CatalogEntryRecord> catalog;
     std::vector<InstalledPackageInput> installed;
     std::vector<std::uint8_t> pk = makePubKey48(42);
+    std::vector<ModuleDeclarationInfo> modules;
+    int inspections = 0;
 
-    logos::sdk::Result<std::vector<CatalogEntryRecord>> listPackages(std::string_view) override {
-        return catalog;
-    }
+    logos::sdk::Result<std::vector<CatalogEntryRecord>> listPackages(std::string_view) override { return catalog; }
     logos::sdk::Result<std::vector<InstalledPackageInput>> listInstalledPackages(std::string_view) override {
         return installed;
     }
     logos::sdk::Result<InspectResultRecord> inspectPackage(
         std::string_view package, std::string_view version, const std::optional<PackageSourceSpec>&) override {
+        ++inspections;
         InspectResultRecord rec;
         rec.package = std::string(package);
         rec.version = version.empty() ? "1.0.0" : std::string(version);
@@ -389,77 +400,89 @@ public:
         rec.signer_kid = bytesOf("dev-key");
         rec.signer_public_key = pk;
         rec.manifest_digest = "abcdef0123456789";
+        rec.modules = modules;
         return rec;
     }
-    logos::sdk::Result<InstalledPackageInput> installPackage(
-        std::string_view package, std::string_view version,
-        const std::optional<PackageSourceSpec>&, std::string_view) override {
-        InstalledPackageInput inst;
-        inst.name = std::string(package);
-        inst.version = version.empty() ? "1.0.0" : std::string(version);
-        inst.manifest_digest = "abcdef0123456789";
-        inst.signer_profile = std::string(trust::kSigningProfileSlhDsa192s);
-        inst.signer_kid = bytesOf("dev-key");
-        inst.signer_public_key = pk;
-        installed.push_back(inst);
-        return inst;
+    logos::sdk::Result<void> watchInstalledPackages(std::function<void()>) override { return {}; }
+    void stopWatching() noexcept override {}
+};
+
+class FakeFetchClient final : public IStorageFetchClient {
+public:
+    std::vector<std::vector<std::uint8_t>> stat_locators;
+    std::vector<std::vector<std::uint8_t>> read_locators;
+    std::optional<FetchFailure> fail;
+    std::vector<std::uint8_t> object;
+
+    logos::sdk::Result<StatAnswer> statObject(std::span<const std::uint8_t> locator) override {
+        stat_locators.emplace_back(locator.begin(), locator.end());
+        if (fail) return StatAnswer{0, fail};
+        return StatAnswer{object.size(), std::nullopt};
     }
-    logos::sdk::Result<InstalledPackageInput> updatePackage(
-        std::string_view package, std::string_view, std::string_view target_version,
-        const std::optional<PackageSourceSpec>&, std::string_view) override {
-        for (auto& i : installed) {
-            if (i.name == package) {
-                i.version = std::string(target_version);
-                return i;
-            }
-        }
-        return logos::sdk::unexpected(logos::sdk::Failure(logos::sdk::ErrorCode::Module, "not installed"));
-    }
-    logos::sdk::Result<void> removePackage(std::string_view package, std::string_view, std::string_view) override {
-        std::erase_if(installed, [&](const InstalledPackageInput& i) { return i.name == package; });
-        return {};
+    logos::sdk::Result<ReadAnswer> readObject(std::span<const std::uint8_t> locator, std::uint64_t offset,
+                                              std::uint32_t length) override {
+        read_locators.emplace_back(locator.begin(), locator.end());
+        if (fail) return ReadAnswer{{}, fail};
+        const auto end = std::min<std::uint64_t>(object.size(), offset + length);
+        return ReadAnswer{std::vector<std::uint8_t>(object.begin() + static_cast<std::ptrdiff_t>(offset),
+                                                    object.begin() + static_cast<std::ptrdiff_t>(end)),
+                          std::nullopt};
     }
 };
 
 class FakeIntentsClient final : public IIntentsClient {
 public:
-    bool approve_all = true;
-    int calls = 0;
+    std::vector<InstallRequestFields> installs;
+    std::vector<UpgradeRequestFields> upgrades;
+    std::vector<UninstallRequestFields> uninstalls;
+    std::vector<std::string> invoked;
+    std::vector<std::pair<std::string, std::string>> results_asked;
+    std::vector<std::string> cancelled;
+    std::map<std::string, IntentOutcomeRecord> outcomes;  // by handle
+    int seq = 0;
 
-    logos::sdk::Result<IntentConsentResult> confirmInstall(
-        std::string_view, std::string_view, std::string_view,
-        const std::vector<std::string>&, std::string_view) override {
-        ++calls;
-        return IntentConsentResult{.approved = approve_all, .resolution = approve_all ? "approved" : "cancelled"};
+    IntentTicket next() {
+        ++seq;
+        return IntentTicket{"h" + std::to_string(seq), "r" + std::to_string(seq), false};
     }
-    logos::sdk::Result<IntentConsentResult> confirmUpgrade(
-        std::string_view, std::string_view, std::string_view, std::string_view,
-        const std::vector<std::string>&, std::string_view) override {
-        ++calls;
-        return IntentConsentResult{.approved = approve_all, .resolution = approve_all ? "approved" : "cancelled"};
+    logos::sdk::Result<IntentTicket> confirmInstall(const InstallRequestFields& f) override {
+        installs.push_back(f);
+        return next();
     }
-    logos::sdk::Result<IntentConsentResult> confirmUninstall(
-        std::string_view, std::string_view, std::string_view) override {
-        ++calls;
-        return IntentConsentResult{.approved = approve_all, .resolution = approve_all ? "approved" : "cancelled"};
+    logos::sdk::Result<IntentTicket> confirmUpgrade(const UpgradeRequestFields& f) override {
+        upgrades.push_back(f);
+        return next();
     }
-    logos::sdk::Result<IntentConsentResult> invokeIntent(
-        std::string_view, std::span<const std::uint8_t>, std::string_view) override {
-        ++calls;
-        return IntentConsentResult{.approved = true, .resolution = "approved"};
+    logos::sdk::Result<IntentTicket> confirmUninstall(const UninstallRequestFields& f) override {
+        uninstalls.push_back(f);
+        return next();
     }
+    logos::sdk::Result<IntentTicket> invokeIntent(std::string_view intent, std::span<const std::uint8_t>,
+                                                  std::string_view) override {
+        invoked.emplace_back(intent);
+        return next();
+    }
+    logos::sdk::Result<IntentOutcomeRecord> getIntentResult(std::string_view handle, std::string_view receipt) override {
+        results_asked.emplace_back(handle, receipt);
+        auto it = outcomes.find(std::string(handle));
+        if (it == outcomes.end()) return IntentOutcomeRecord{};  // still pending
+        return it->second;
+    }
+    logos::sdk::Result<bool> cancelIntent(std::string_view handle, std::string_view) override {
+        cancelled.emplace_back(handle);
+        return true;
+    }
+    void setEvents(Events) override {}
 };
 
-void testCatalogClientAndInstaller() {
+void testCatalogReads() {
+    std::cout << "[catalog] Reads, and the configured catalog locator only...\n";
     FakePmClient pm;
     pm.catalog.push_back({
         .package = "delivery-demo",
         .version = "1.0.0",
         .source = {.kind = "lgx", .storage = "https", .object = bytesOf("https://releases.logos.co/delivery.lgx")},
     });
-    FakeIntentsClient intents;
-    InstallProgress progress;
-
     trust::TrustDocument doc;
     doc.revision = 1;
     doc.anchors = {{.kid = bytesOf("dev-key"), .public_key = pm.pk, .packages = {"delivery-demo"}}};
@@ -470,31 +493,303 @@ void testCatalogClientAndInstaller() {
     CHECK(cat.rows().size() == 1);
     CHECK(cat.rows()[0].name == "delivery-demo");
     CHECK(!cat.rows()[0].is_installed);
+    CHECK(cat.lastCatalogRead().state == CatalogClient::CatalogRead::State::NotConfigured);
 
-    Installer installer(pm, &intents, progress, &doc);
-    // Denied consent -> Cancelled
-    intents.approve_all = false;
-    auto cancelled = installer.installPackage("delivery-demo", "1.0.0");
-    CHECK(cancelled.outcome == InstallOutcome::Cancelled);
-    CHECK(pm.installed.empty());
+    // The configured locator is the one fetched, and only it: an entry's own source in the catalog is
+    // never fetched as a catalog.
+    UiCatalogMetadata meta;
+    meta.sequence = 7;
+    UiCatalogMetadataEntry e;
+    e.package = "delivery-demo";
+    e.version = "1.0.0";
+    e.display_name = "Delivery";
+    e.standalone_source = PackageSourceSpec{.kind = "lgx", .storage = "https", .object = bytesOf("https://elsewhere.example/c.cbor")};
+    meta.entries.push_back(e);
+    FakeFetchClient fetch;
+    fetch.object = encodeUiCatalogMetadataCbor(meta);
+    const auto locator = bytesOf("https://catalog.logos.co/ui.cbor");
+    CHECK(cat.refresh(pm, &fetch, locator).has_value());
+    CHECK(cat.lastCatalogRead().state == CatalogClient::CatalogRead::State::Ok);
+    CHECK(fetch.stat_locators.size() == 1 && fetch.stat_locators[0] == locator);
+    CHECK(!fetch.read_locators.empty());
+    for (const auto& l : fetch.read_locators) CHECK(l == locator);
+    CHECK(cat.rows()[0].display_name == "Delivery");
 
-    // Approved consent -> Installed
-    intents.approve_all = true;
-    auto installed = installer.installPackage("delivery-demo", "1.0.0");
-    CHECK(installed.outcome == InstallOutcome::Done);
-    CHECK(installed.installed.has_value());
-    CHECK(pm.installed.size() == 1);
+    // No locator configured: nothing is fetched, no fallback.
+    FakeFetchClient idle;
+    idle.object = fetch.object;
+    CHECK(cat.refresh(pm, &idle, {}).has_value());
+    CHECK(idle.stat_locators.empty() && idle.read_locators.empty());
+    CHECK(cat.lastCatalogRead().state == CatalogClient::CatalogRead::State::NotConfigured);
 
-    // Update -> 1.1.0
-    auto updated = installer.updatePackage("delivery-demo", "1.0.0", "1.1.0");
-    CHECK(updated.outcome == InstallOutcome::Done);
-    CHECK(pm.installed[0].version == "1.1.0");
+    // `not-ready`: "catalog not available yet", asked once.
+    FakeFetchClient notready;
+    notready.fail = FetchFailure{"not-ready", "starting"};
+    CHECK(cat.refresh(pm, &notready, locator).has_value());
+    CHECK(cat.lastCatalogRead().state == CatalogClient::CatalogRead::State::NotReady);
+    CHECK(notready.stat_locators.size() == 1);
 
-    // Uninstall -> removed
-    auto removed = installer.uninstallPackage("delivery-demo", "1.1.0");
-    CHECK(removed.outcome == InstallOutcome::Done);
-    CHECK(pm.installed.empty());
-    CHECK(intents.calls == 4);
+    // An unlisted host: the provider's failure as it gave it, never retried.
+    FakeFetchClient unlisted;
+    unlisted.fail = FetchFailure{"unavailable", "host not in allowed_hosts"};
+    CHECK(cat.refresh(pm, &unlisted, locator).has_value());
+    CHECK(cat.lastCatalogRead().state == CatalogClient::CatalogRead::State::Failed);
+    CHECK(cat.lastCatalogRead().code == "unavailable");
+    CHECK(cat.lastCatalogRead().detail == "host not in allowed_hosts");
+    CHECK(unlisted.stat_locators.size() == 1 && unlisted.read_locators.empty());
+}
+
+void testRequests() {
+    std::cout << "[requests] Installs are requests to the person, never store writes...\n";
+    FakePmClient pm;
+    RequestedPermissionInfo net;
+    net.permission = "net-outbound";
+    ModuleDeclarationInfo mod;
+    mod.module_name = "delivery_module";
+    mod.requested_permissions.push_back(net);
+    pm.modules = {mod};
+    trust::TrustDocument doc;
+    doc.revision = 1;
+    doc.anchors = {{.kid = bytesOf("dev-key"), .public_key = pm.pk, .packages = {"delivery-demo"}}};
+
+    // Consent never fails open: no intents client, no request.
+    PackageRequester none(&pm, nullptr, &doc);
+    auto refused = none.requestInstall("delivery-demo", "1.0.0");
+    CHECK(!refused && refused.error().code == logos::sdk::ErrorCode::NotReady);
+    CHECK(!none.requestUninstall("delivery-demo", "1.0.0"));
+    CHECK(!none.requestUpgrade("delivery-demo", "1.0.0", "1.1.0"));
+    CHECK(!none.requestIntent("basecamp.apps.launch"));
+
+    FakeIntentsClient intents;
+    PackageRequester req(&pm, &intents, &doc);
+    auto inst = req.requestInstall("delivery-demo", "1.0.0");
+    CHECK(inst.has_value());
+    CHECK(inst && inst->handle == "h1" && inst->kind == PendingRequest::Kind::Install);
+    CHECK(intents.installs.size() == 1);
+    CHECK(intents.installs[0].package_name == "delivery-demo");
+    CHECK(intents.installs[0].version == "1.0.0");
+    CHECK(!intents.installs[0].signer_kid.empty());
+    CHECK(intents.installs[0].requested_permissions == std::vector<std::string>{"net-outbound"});
+    CHECK(!intents.installs[0].source.has_value());
+    CHECK(req.pendingFor("delivery-demo").has_value());
+
+    // An address is passed as given; a file on this machine, a `local` store path or a nix source is not.
+    const PackageSourceSpec addr{.kind = "lgx", .storage = "https", .object = bytesOf("https://releases.logos.co/d.lgx")};
+    CHECK(req.requestInstall("delivery-demo", "1.0.0", addr).has_value());
+    CHECK(intents.installs.size() == 2 && intents.installs[1].source && intents.installs[1].source->object == addr.object);
+    const int before = pm.inspections;
+    CHECK(!req.requestInstall("delivery-demo", "1.0.0",
+                              PackageSourceSpec{.kind = "lgx", .storage = "local", .object = bytesOf("/tmp/x.lgx")}));
+    CHECK(!req.requestInstall("delivery-demo", "1.0.0",
+                              PackageSourceSpec{.kind = "lgx", .storage = "https", .object = bytesOf("file:///tmp/x.lgx")}));
+    CHECK(!req.requestInstall("delivery-demo", "1.0.0", PackageSourceSpec{.kind = "nix", .flake_ref = "github:x/y"}));
+    CHECK(intents.installs.size() == 2);
+    CHECK(pm.inspections == before);
+
+    // Upgrade: `confirm_upgrade` with what the target adds over the installed version.
+    InstalledPackageInput old;
+    old.name = "delivery-demo";
+    old.version = "1.0.0";
+    pm.installed = {old};
+    const std::size_t inst_count = intents.installs.size();
+    auto up = req.requestUpgrade("delivery-demo", "1.0.0", "1.1.0");
+    CHECK(up.has_value());
+    CHECK(intents.upgrades.size() == 1);
+    CHECK(intents.upgrades[0].from_version == "1.0.0" && intents.upgrades[0].to_version == "1.1.0");
+    CHECK(intents.upgrades[0].added_permissions == std::vector<std::string>{"net-outbound"});
+    CHECK(intents.installs.size() == inst_count);
+
+    auto un = req.requestUninstall("delivery-demo", "1.0.0");
+    CHECK(un.has_value());
+    CHECK(intents.uninstalls.size() == 1 && intents.uninstalls[0].package_name == "delivery-demo");
+
+    auto launch = req.requestIntent("basecamp.apps.launch");
+    CHECK(launch.has_value() && launch->kind == PendingRequest::Kind::Intent);
+    CHECK(intents.invoked == std::vector<std::string>{"basecamp.apps.launch"});
+
+    // Following: pending answers nothing; settled answers the outcome, pulled with the receipt.
+    CHECK(!req.settle(inst->handle).has_value());
+    CHECK(intents.results_asked.back() == std::make_pair(std::string("h1"), std::string("r1")));
+    intents.outcomes["h1"] = IntentOutcomeRecord{.resolved = true, .approved = false, .resolution = "denied"};
+    auto settled = req.settle("h1");
+    CHECK(settled && settled->outcome.resolution == "denied" && settled->request.package_name == "delivery-demo");
+    CHECK(!req.settle("h1").has_value());     // settled once
+    CHECK(!req.settle("other-module").has_value());  // another module's request
+    CHECK(req.cancel(un->handle).has_value());
+    CHECK(intents.cancelled.back() == un->handle);
+    CHECK(!req.cancel("other-module").has_value());
+}
+
+void testRouteRequests() {
+    std::cout << "[routes] Each client's route: generated root and schema, narrow access, its provider...\n";
+    using ::logos::client::IntentsModuleClient;
+    using ::logos::client::LcnNSStorageFetchClient;
+    using ::logos::client::LogosPackageManagerClient;
+    auto has = [](const std::optional<std::vector<std::array<std::uint8_t, 32>>>& list,
+                  const std::array<std::uint8_t, 32>& root) {
+        return list && std::find(list->begin(), list->end(), root) != list->end();
+    };
+    auto sorted = [](const std::optional<std::vector<std::array<std::uint8_t, 32>>>& list) {
+        return list && std::is_sorted(list->begin(), list->end()) &&
+               std::adjacent_find(list->begin(), list->end()) == list->end();
+    };
+
+    RouteClientOptions at_pm;
+    at_pm.provider = logos::sdk::RouteProviderAddress{"package_manager", std::nullopt};
+    const auto pmr = packageManagerReadRoute(at_pm);
+    using P = LogosPackageManagerClient;
+    CHECK(pmr.contract_root == P::contract_root);
+    CHECK(pmr.schema_cbor.size() == P::schema_response.size());
+    CHECK(pmr.request_key.empty());
+    CHECK(pmr.provider && pmr.provider->provider == "package_manager");
+    CHECK(pmr.access.methods && pmr.access.methods->size() == 4u && sorted(pmr.access.methods));
+    CHECK(has(pmr.access.methods, P::method_root_list_packages));
+    CHECK(has(pmr.access.methods, P::method_root_list_installed_packages));
+    CHECK(has(pmr.access.methods, P::method_root_inspect_package));
+    CHECK(has(pmr.access.methods, P::method_root_watch_installed_packages));
+    CHECK(!has(pmr.access.methods, P::method_root_install_package));
+    CHECK(!has(pmr.access.methods, P::method_root_update_package));
+    CHECK(!has(pmr.access.methods, P::method_root_remove_package));
+    CHECK(!has(pmr.access.methods, P::method_root_get_runtime_handoff));
+    CHECK(pmr.access.subscribe_events && pmr.access.subscribe_events->size() == 1u &&
+          (*pmr.access.subscribe_events)[0] == P::event_root_installed_packages_changed_event);
+    CHECK(!has(pmr.access.subscribe_events, P::event_root_operation_progress_event));
+    CHECK(pmr.access.publish_events && pmr.access.publish_events->empty());
+
+    RouteClientOptions at_store;
+    at_store.provider = logos::sdk::RouteProviderAddress{"local_store", std::nullopt};
+    const auto sfr = storageFetchReadRoute(at_store);
+    using S = LcnNSStorageFetchClient;
+    CHECK(sfr.contract_root == S::contract_root);
+    CHECK(sfr.provider && sfr.provider->provider == "local_store");
+    CHECK(sfr.access.methods && sfr.access.methods->size() == 2u && sorted(sfr.access.methods));
+    CHECK(has(sfr.access.methods, S::method_root_stat_object));
+    CHECK(has(sfr.access.methods, S::method_root_read_object));
+    CHECK(!has(sfr.access.methods, S::method_root_fetch_readiness));
+    CHECK(sfr.access.subscribe_events && sfr.access.subscribe_events->empty());
+    CHECK(sfr.access.publish_events && sfr.access.publish_events->empty());
+
+    RouteClientOptions at_intents;
+    at_intents.provider = logos::sdk::RouteProviderAddress{"intents_module", std::nullopt};
+    using I = IntentsModuleClient;
+    const auto ir = intentsRequestRoute(at_intents, false);
+    CHECK(ir.contract_root == I::contract_root);
+    CHECK(ir.access.methods && ir.access.methods->size() == 5u && sorted(ir.access.methods));
+    CHECK(has(ir.access.methods, I::method_root_confirm_install));
+    CHECK(has(ir.access.methods, I::method_root_confirm_upgrade));
+    CHECK(has(ir.access.methods, I::method_root_confirm_uninstall));
+    CHECK(has(ir.access.methods, I::method_root_get_intent_result));
+    CHECK(has(ir.access.methods, I::method_root_cancel_intent));
+    CHECK(!has(ir.access.methods, I::method_root_invoke_intent));
+    CHECK(!has(ir.access.methods, I::method_root_respond_intent));
+    CHECK(!has(ir.access.methods, I::method_root_list_pending_intents));
+    CHECK(!has(ir.access.methods, I::method_root_register_presenter));
+    CHECK(ir.access.subscribe_events && ir.access.subscribe_events->size() == 1u &&
+          (*ir.access.subscribe_events)[0] == I::event_root_intent_resolved_event);
+    const auto iri = intentsRequestRoute(at_intents, true);
+    CHECK(iri.access.methods && iri.access.methods->size() == 6u && has(iri.access.methods, I::method_root_invoke_intent));
+}
+
+void testTypedDecoding() {
+    std::cout << "[typed] PM records are read from the generated types (M11)...\n";
+    namespace pmg = ::logos::package_manager;
+    pmg::Installed_package_record rec;
+    rec.identity = {"delivery-demo", "1.2.0"};
+    rec.variant = "darwin-arm64";
+    pmg::Package_source_AR_Lgx lgx;
+    lgx.storage = "https";
+    lgx.object = bytesOf("https://releases.logos.co/d.lgx");
+    rec.source.arm = lgx;
+    for (std::size_t i = 0; i < 48; ++i) rec.signer.public_key[i] = static_cast<std::uint8_t>(i);
+    rec.manifest_commitment.value_root.fill(0xab);
+    ::logos::package_manifest::Module_declaration m;
+    m.module = "delivery_module";
+    m.artifact = "bin";
+    ::logos::schema_commitment pc;
+    pc.schema_root.fill(0x11);
+    m.primary_contract = pc;
+    ::logos::package_manifest::Requested_permission rp;
+    rp.permission = "net-outbound";
+    rp.reason = "relay";
+    m.requested_permissions = std::vector<::logos::package_manifest::Requested_permission>{rp};
+    rec.modules.push_back(m);
+    pmg::Installed_artifact art;
+    art.id = "bin";
+    art.kind = pmg::Installed_artifact_Kind::Module_binary;
+    art.local_path = "/store/bin";
+    art.hash.fill(0x22);
+    rec.artifacts.push_back(art);
+
+    const auto inst = records::fromInstalledRecord(rec);
+    CHECK(inst.name == "delivery-demo" && inst.version == "1.2.0" && inst.variant == "darwin-arm64");
+    CHECK(inst.source_kind == "lgx" && inst.source_storage == "https");
+    CHECK(inst.signer_public_key.size() == 48u && inst.signer_public_key[47] == 47);
+    CHECK(inst.manifest_digest.size() == 64u && inst.manifest_digest.starts_with("abab"));
+    CHECK(inst.modules.size() == 1u && inst.modules[0].module_name == "delivery_module");
+    CHECK(inst.modules[0].primary_contract_root_hex.starts_with("1111"));
+    CHECK(inst.modules[0].requested_permissions.size() == 1u &&
+          inst.modules[0].requested_permissions[0].reason == "relay");
+    CHECK(inst.artifacts.size() == 1u && inst.artifacts[0].kind == "module-binary");
+
+    pmg::Package_catalog_entry ce;
+    ce.identity = {"delivery-demo", "1.3.0"};
+    pmg::Package_source_AR_Nix nix;
+    nix.flake_ref = "github:logos-co/delivery";
+    ce.source.arm = nix;
+    const auto entry = records::fromCatalogEntry(ce);
+    CHECK(entry.package == "delivery-demo" && entry.version == "1.3.0" && entry.source.kind == "nix" &&
+          entry.source.flake_ref == "github:logos-co/delivery");
+
+    pmg::Package_error err{pmg::Package_error_code::Package_unavailable, std::string("gone")};
+    CHECK(records::packageFailure(err).message.value_or("") == "package-unavailable: gone");
+
+    // A response decoded from its CBOR by the generated codec, not by field lookups.
+    pmg::List_packages_response resp;
+    pmg::List_packages_response_AR_Map_packages page;
+    page.packages.push_back(ce);
+    resp.arm = page;
+    auto bytes = ::logos::sdk::encode(resp);
+    CHECK(bytes.has_value());
+    if (bytes) {
+        auto back = ::logos::sdk::decode<pmg::List_packages_response>(*bytes);
+        CHECK(back.has_value());
+        if (back) {
+            const auto* p = std::get_if<pmg::List_packages_response_AR_Map_packages>(&back->arm);
+            CHECK(p && p->packages.size() == 1u && records::fromCatalogEntry(p->packages[0]).version == "1.3.0");
+        }
+    }
+}
+
+// [DECISIONS G348] Scripted attempts: what a route client does with each first outcome.
+int retryAttempts(detail::CallStage stage, logos::sdk::ErrorCode code) {
+    int n = 0;
+    auto r = detail::call_with_retry<int>([&]() -> detail::CallAttempt<int> {
+        ++n;
+        if (n == 1) return {stage, logos::sdk::unexpected(logos::sdk::Failure(code, "scripted"))};
+        return {detail::CallStage::Completed, 7};
+    });
+    CHECK(n == 1 || (r && *r == 7));
+    return n;
+}
+
+void testRetryRule() {
+    std::cout << "[retry] A call is made again only when it did not run (G348)...\n";
+    using detail::CallStage;
+    using logos::sdk::ErrorCode;
+    // Never again once it may have run: a `confirm_install` ending in TRANSPORT_ERROR does not ask twice.
+    CHECK(retryAttempts(CallStage::Completed, ErrorCode::Transport) == 1);
+    CHECK(retryAttempts(CallStage::Completed, ErrorCode::Timeout) == 1);
+    CHECK(retryAttempts(CallStage::Completed, ErrorCode::Cancelled) == 1);
+    CHECK(retryAttempts(CallStage::Completed, ErrorCode::Module) == 1);
+    CHECK(retryAttempts(CallStage::Abandoned, ErrorCode::Timeout) == 1);
+    CHECK(retryAttempts(CallStage::Abandoned, ErrorCode::NotReady) == 1);
+    // Once more on a new route when it did not run.
+    CHECK(retryAttempts(CallStage::Unsent, ErrorCode::NotReady) == 2);
+    CHECK(retryAttempts(CallStage::Unsent, ErrorCode::NotAuthorised) == 2);
+    CHECK(retryAttempts(CallStage::Unsent, ErrorCode::Transport) == 2);
+    CHECK(retryAttempts(CallStage::Completed, ErrorCode::NotReady) == 2);
+    CHECK(retryAttempts(CallStage::Completed, ErrorCode::NotAuthorised) == 2);
+    CHECK(retryAttempts(CallStage::Unsent, ErrorCode::InvalidParams) == 1);
 }
 
 }  // namespace
@@ -506,7 +801,11 @@ int main() {
     testTrustSlhDsaContinuityAndIcuSpoof();
     testPackageTrustAndConsentSeparation();
     testApprovalAndProgressAndFilterAndListSource();
-    testCatalogClientAndInstaller();
+    testCatalogReads();
+    testRequests();
+    testRouteRequests();
+    testTypedDecoding();
+    testRetryRule();
 
     if (g_failures != 0) {
         std::cerr << "INSTALLER_CORE_TESTS_FAILED: " << g_failures << " assertion(s)\n";

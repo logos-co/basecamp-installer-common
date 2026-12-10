@@ -1,5 +1,5 @@
-// logos/installer/core/Installer.hpp — Qt-free C++20 Logos Core package catalog & installer
-// orchestration over `logos_package_manager`, `lcn.storage_fetch`, and `intents_module`.
+// logos/installer/core/Installer.hpp — Qt-free C++20 Logos Core package catalog over
+// `logos_package_manager` and `lcn.storage_fetch` reads, and install requests through `intents_module`.
 #pragma once
 
 #include <logos/installer/core/Approval.hpp>
@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -86,7 +87,9 @@ std::optional<UiCatalogMetadata> parseUiCatalogMetadataCbor(std::span<const std:
                                                             std::string* error_out = nullptr);
 std::vector<std::uint8_t> encodeUiCatalogMetadataCbor(const UiCatalogMetadata& meta);
 
-// Abstract client for `logos_package_manager` (`spec/mirrors/PKG/app-a.contract.cddl`).
+// ── Reads: `logos_package_manager` (spec App A) ─────────────────────────────
+// The reads a Basecamp backend makes. It never writes the store: an install, upgrade or removal is a
+// request to the person, through `intents_module` (`IIntentsClient`), that the shell carries out.
 class IPackageManagerClient {
 public:
     virtual ~IPackageManagerClient() = default;
@@ -99,165 +102,117 @@ public:
         std::string_view package,
         std::string_view version,
         const std::optional<PackageSourceSpec>& source = std::nullopt) = 0;
-    virtual logos::sdk::Result<InstalledPackageInput> installPackage(
-        std::string_view package,
-        std::string_view version,
-        const std::optional<PackageSourceSpec>& source,
-        std::string_view progress_key) = 0;
-    virtual logos::sdk::Result<InstalledPackageInput> updatePackage(
-        std::string_view package,
-        std::string_view current_version,
-        std::string_view target_version,
-        const std::optional<PackageSourceSpec>& source,
-        std::string_view progress_key) = 0;
-    virtual logos::sdk::Result<void> removePackage(
-        std::string_view package,
-        std::string_view version,
-        std::string_view progress_key) = 0;
+
+    // `watch_installed_packages` + `installed_packages_changed_event` [SPEC PKG l.1744-1745]: the event
+    // comes only through the watch's own call. `on_changed` runs, off the SDK's threads, after each event
+    // and after each new watch that replaces one that ended; the caller queries again. A watch that
+    // could not start is retried later; `stopWatching` ends it.
+    virtual logos::sdk::Result<void> watchInstalledPackages(std::function<void()> on_changed) = 0;
+    virtual void stopWatching() noexcept = 0;
 };
 
-// Abstract client for `lcn.storage_fetch` (`https_fetch_module`, `storage_module`, `lcn_local_store`).
+// ── Reads: `lcn.storage_fetch` (`https_fetch_module`, `storage_module`, `lcn_local_store`) ────────
+// A provider's answer: the size or bytes, or the failure exactly as the provider gave it.
+struct FetchFailure {
+    std::string code;    // "invalid-length" / "invalid-locator" / "not-ready" / "unavailable" / "out-of-range"
+    std::string detail;
+};
+
+struct StatAnswer {
+    std::uint64_t size = 0;
+    std::optional<FetchFailure> failure;
+};
+
+struct ReadAnswer {
+    std::vector<std::uint8_t> data;
+    std::optional<FetchFailure> failure;
+};
+
 class IStorageFetchClient {
 public:
     virtual ~IStorageFetchClient() = default;
 
-    virtual logos::sdk::Result<std::string> fetchReadiness() = 0;
-    virtual logos::sdk::Result<std::uint64_t> statObject(std::span<const std::uint8_t> locator) = 0;
-    virtual logos::sdk::Result<std::vector<std::uint8_t>> readObject(
+    virtual logos::sdk::Result<StatAnswer> statObject(std::span<const std::uint8_t> locator) = 0;
+    virtual logos::sdk::Result<ReadAnswer> readObject(
         std::span<const std::uint8_t> locator, std::uint64_t offset, std::uint32_t length) = 0;
 };
 
-// Abstract client for `intents_module` (`contracts/intents_module.cddl`).
-struct IntentConsentResult {
-    bool approved = false;
-    std::string resolution;   // "approved", "denied", "cancelled", "failed", "expired"
+// ── Requests: `intents_module` ──────────────────────────────────────────────
+// A request answers at once with a handle and a receipt; the person decides later. The requester
+// waits for `intent_resolved_event` (handle only) and then pulls the outcome with the receipt
+// (intents_module docs/design.md, "Results are pulled with a receipt").
+struct IntentTicket {
     std::string handle;
     std::string receipt;
+    bool resolved = false;
+};
+
+struct IntentOutcomeRecord {
+    bool resolved = false;
+    bool approved = false;
+    std::string resolution;  // "approved" / "denied" / "cancelled" / "failed" / "expired"
+    std::string responder;
+    std::vector<std::uint8_t> result_cbor;
+    std::string error_code;
     std::string error_message;
+};
+
+// An `lgx` source given by address (`intents.package_source`): never a file on this machine.
+struct LgxAddress {
+    std::string storage;
+    std::vector<std::uint8_t> object;
+};
+
+// The requester's words. `signer_kid`, `requested_permissions` and `summary` are what the catalog and the
+// inspection claim; the shell verifies the package itself before it installs anything.
+struct InstallRequestFields {
+    std::string package_name;
+    std::string version;
+    std::string signer_kid;
+    std::vector<std::string> requested_permissions;
+    std::string summary;
+    std::optional<LgxAddress> source;
+};
+
+struct UpgradeRequestFields {
+    std::string package_name;
+    std::string from_version;
+    std::string to_version;
+    std::string signer_kid;
+    std::vector<std::string> added_permissions;
+    std::string summary;
+    std::optional<LgxAddress> source;
+};
+
+struct UninstallRequestFields {
+    std::string package_name;
+    std::string version;
+    std::string summary;
 };
 
 class IIntentsClient {
 public:
     virtual ~IIntentsClient() = default;
 
-    virtual logos::sdk::Result<IntentConsentResult> confirmInstall(
-        std::string_view package_name,
-        std::string_view version,
-        std::string_view signer_kid,
-        const std::vector<std::string>& requested_permissions,
-        std::string_view summary) = 0;
-
-    virtual logos::sdk::Result<IntentConsentResult> confirmUpgrade(
-        std::string_view package_name,
-        std::string_view from_version,
-        std::string_view to_version,
-        std::string_view signer_kid,
-        const std::vector<std::string>& added_permissions,
-        std::string_view summary) = 0;
-
-    virtual logos::sdk::Result<IntentConsentResult> confirmUninstall(
-        std::string_view package_name,
-        std::string_view version,
-        std::string_view summary) = 0;
-
-    virtual logos::sdk::Result<IntentConsentResult> invokeIntent(
+    virtual logos::sdk::Result<IntentTicket> confirmInstall(const InstallRequestFields& fields) = 0;
+    virtual logos::sdk::Result<IntentTicket> confirmUpgrade(const UpgradeRequestFields& fields) = 0;
+    virtual logos::sdk::Result<IntentTicket> confirmUninstall(const UninstallRequestFields& fields) = 0;
+    virtual logos::sdk::Result<IntentTicket> invokeIntent(
         std::string_view intent,
         std::span<const std::uint8_t> params_cbor = {},
         std::string_view target_provider = {}) = 0;
-};
+    virtual logos::sdk::Result<IntentOutcomeRecord> getIntentResult(std::string_view handle,
+                                                                   std::string_view receipt) = 0;
+    virtual logos::sdk::Result<bool> cancelIntent(std::string_view handle, std::string_view receipt) = 0;
 
-// Concrete `logos::sdk::Route` adapters (Qt-free C++20, using `logos::sdk::cbor` + `Route::call_raw`).
-#if defined(__GNUC__) || defined(__clang__)
-#define LOGOS_INSTALLER_HIDDEN __attribute__((visibility("hidden")))
-#else
-#define LOGOS_INSTALLER_HIDDEN
-#endif
-
-class LOGOS_INSTALLER_HIDDEN RoutePackageManagerClient final : public IPackageManagerClient {
-public:
-    explicit RoutePackageManagerClient(logos::sdk::Route* route, std::uint64_t timeout_ms = 30000)
-        : route_(route), timeout_ms_(timeout_ms) {}
-
-    void setRoute(logos::sdk::Route* route) noexcept { route_ = route; }
-
-    logos::sdk::Result<std::vector<CatalogEntryRecord>> listPackages(
-        std::string_view package_filter = {}) override;
-    logos::sdk::Result<std::vector<InstalledPackageInput>> listInstalledPackages(
-        std::string_view package_filter = {}) override;
-    logos::sdk::Result<InspectResultRecord> inspectPackage(
-        std::string_view package,
-        std::string_view version,
-        const std::optional<PackageSourceSpec>& source = std::nullopt) override;
-    logos::sdk::Result<InstalledPackageInput> installPackage(
-        std::string_view package,
-        std::string_view version,
-        const std::optional<PackageSourceSpec>& source,
-        std::string_view progress_key) override;
-    logos::sdk::Result<InstalledPackageInput> updatePackage(
-        std::string_view package,
-        std::string_view current_version,
-        std::string_view target_version,
-        const std::optional<PackageSourceSpec>& source,
-        std::string_view progress_key) override;
-    logos::sdk::Result<void> removePackage(
-        std::string_view package,
-        std::string_view version,
-        std::string_view progress_key) override;
-
-private:
-    logos::sdk::Route* route_ = nullptr;
-    std::uint64_t timeout_ms_ = 30000;
-};
-
-class LOGOS_INSTALLER_HIDDEN RouteStorageFetchClient final : public IStorageFetchClient {
-public:
-    explicit RouteStorageFetchClient(logos::sdk::Route* route, std::uint64_t timeout_ms = 30000)
-        : route_(route), timeout_ms_(timeout_ms) {}
-
-    void setRoute(logos::sdk::Route* route) noexcept { route_ = route; }
-
-    logos::sdk::Result<std::string> fetchReadiness() override;
-    logos::sdk::Result<std::uint64_t> statObject(std::span<const std::uint8_t> locator) override;
-    logos::sdk::Result<std::vector<std::uint8_t>> readObject(
-        std::span<const std::uint8_t> locator, std::uint64_t offset, std::uint32_t length) override;
-
-private:
-    logos::sdk::Route* route_ = nullptr;
-    std::uint64_t timeout_ms_ = 30000;
-};
-
-class LOGOS_INSTALLER_HIDDEN RouteIntentsClient final : public IIntentsClient {
-public:
-    explicit RouteIntentsClient(logos::sdk::Route* route, std::uint64_t timeout_ms = 30000)
-        : route_(route), timeout_ms_(timeout_ms) {}
-
-    void setRoute(logos::sdk::Route* route) noexcept { route_ = route; }
-
-    logos::sdk::Result<IntentConsentResult> confirmInstall(
-        std::string_view package_name,
-        std::string_view version,
-        std::string_view signer_kid,
-        const std::vector<std::string>& requested_permissions,
-        std::string_view summary) override;
-    logos::sdk::Result<IntentConsentResult> confirmUpgrade(
-        std::string_view package_name,
-        std::string_view from_version,
-        std::string_view to_version,
-        std::string_view signer_kid,
-        const std::vector<std::string>& added_permissions,
-        std::string_view summary) override;
-    logos::sdk::Result<IntentConsentResult> confirmUninstall(
-        std::string_view package_name,
-        std::string_view version,
-        std::string_view summary) override;
-    logos::sdk::Result<IntentConsentResult> invokeIntent(
-        std::string_view intent,
-        std::span<const std::uint8_t> params_cbor = {},
-        std::string_view target_provider = {}) override;
-
-private:
-    logos::sdk::Route* route_ = nullptr;
-    std::uint64_t timeout_ms_ = 30000;
+    // `on_settled(handle)` runs, off the SDK's threads, for each `intent_resolved_event`;
+    // `on_rearmed()` after the event subscription was armed again on a new route, when an event may
+    // have been missed. Either may concern another module's request: the handle decides.
+    struct Events {
+        std::function<void(const std::string& handle)> on_settled;
+        std::function<void()> on_rearmed;
+    };
+    virtual void setEvents(Events events) = 0;
 };
 
 // Catalog aggregator merging `logos_package_manager` installed & catalog entries with
@@ -276,11 +231,27 @@ public:
     const trust::TrustDocument& trustDocument() const noexcept { return trust_doc_; }
     bool trustLoaded() const noexcept { return trust_loaded_; }
 
-    // Fetches installed + available packages from `pm` and optional UI catalog metadata from
-    // `storage_fetch` (if `ui_catalog_locator` is non-empty), rebuilding merged `rows()`.
+    // Fetches installed + available packages from `pm` and the UI catalog metadata from
+    // `storage_fetch` at `ui_catalog_locator`, rebuilding merged `rows()`. The locator is the one the
+    // backend's protected configuration names: nothing a view or the catalog says replaces it, and no
+    // other locator is tried. A failed read is never retried here; `lastCatalogRead()` says why.
     logos::sdk::Result<void> refresh(IPackageManagerClient& pm,
                                      IStorageFetchClient* storage_fetch = nullptr,
                                      std::span<const std::uint8_t> ui_catalog_locator = {});
+
+    // How the last `refresh` read the UI catalog metadata.
+    struct CatalogRead {
+        enum class State : std::uint8_t {
+            NotConfigured = 0,  // no locator configured (or no fetch client): no metadata, nothing fetched
+            Ok = 1,
+            NotReady = 2,       // the provider answered `not-ready`: "catalog not available yet", try later
+            Failed = 3,         // any other failure, as the provider (or the route) gave it
+        };
+        State state = State::NotConfigured;
+        std::string code;
+        std::string detail;
+    };
+    const CatalogRead& lastCatalogRead() const noexcept { return catalog_read_; }
 
     // Pure in-memory rebuild (also used by unit tests and incremental updates).
     void rebuildRows(const std::vector<CatalogEntryRecord>& catalog_entries,
@@ -308,79 +279,89 @@ private:
     std::vector<PackageRowData> rows_;
     std::map<std::string, InstalledPackageInput> installed_by_name_;
     std::vector<RepositoryInfo> repositories_;
+    CatalogRead catalog_read_;
 };
 
-// High-level Qt-free installer coordinator driving consent (`intents_module`) +
-// package operations (`logos_package_manager`) + `InstallProgress` updates.
-enum class InstallOutcome : std::uint32_t {
-    Done      = 0,
-    Cancelled = 1,
-    Failed    = 2,
+// ── Requests: what a backend asks the person ────────────────────────────────
+// A backend never installs, upgrades or removes: it raises the matching `confirm_*` with the names the
+// shell needs, answers its view with the handle, and follows the request to its outcome. Progress is
+// the shell's. With no intents client a request fails: consent never fails open.
+struct PendingRequest {
+    enum class Kind : std::uint8_t { Install = 0, Upgrade = 1, Uninstall = 2, Intent = 3 };
+    Kind kind = Kind::Install;
+    std::string handle;
+    std::string package_name;  // empty for an `invoke_intent` request
+    std::string version;       // the version asked for (the target of an upgrade)
 };
 
-struct OperationOutcome {
-    std::string package_name;
-    InstallOutcome outcome = InstallOutcome::Done;
-    std::string error;
-    std::optional<InstalledPackageInput> installed;
-    std::optional<ConsentPresentation> consent;
+struct SettledRequest {
+    PendingRequest request;
+    IntentOutcomeRecord outcome;
 };
 
-class Installer {
+class PackageRequester {
 public:
-    Installer(IPackageManagerClient& pm,
-              IIntentsClient* intents,
-              InstallProgress& progress,
-              const trust::TrustDocument* trust_doc = nullptr)
-        : pm_(pm), intents_(intents), progress_(progress), trust_doc_(trust_doc) {}
+    PackageRequester(IPackageManagerClient* pm, IIntentsClient* intents, const trust::TrustDocument* trust_doc = nullptr)
+        : pm_(pm), intents_(intents), trust_doc_(trust_doc) {}
 
     void setTrustDocument(const trust::TrustDocument* doc) noexcept { trust_doc_ = doc; }
 
-    // Inspects & verifies a package, building strict `[BC-C5]` ConsentPresentation.
+    // Inspects a package (a read) and builds its `[BC-C5]` ConsentPresentation.
     logos::sdk::Result<ConsentPresentation> verifyPackage(
         std::string_view package_name,
         std::string_view version,
         const std::optional<PackageSourceSpec>& source = std::nullopt,
         std::string_view from_version = {});
 
-    // Inspect -> confirm_install via intents_module -> install_package via logos_package_manager.
-    OperationOutcome installPackage(
-        std::string_view package_name,
-        std::string_view version,
-        std::string_view repository_url = {},
-        const std::optional<PackageSourceSpec>& explicit_source = std::nullopt,
-        bool skip_consent = false);
+    // `confirm_install`: inspects the package, refuses one the trust policy blocks, and asks. A
+    // source is an `lgx` address only (`kind: "lgx"`, never `storage: "local"` or a `file:` URL).
+    // Answers the handle; the receipt stays here.
+    logos::sdk::Result<PendingRequest> requestInstall(std::string_view package_name,
+                                                      std::string_view version,
+                                                      const std::optional<PackageSourceSpec>& source = std::nullopt);
 
-    // Inspect -> confirm_upgrade via intents_module -> update_package via logos_package_manager.
-    OperationOutcome updatePackage(
-        std::string_view package_name,
-        std::string_view current_version,
-        std::string_view target_version,
-        std::string_view repository_url = {},
-        const std::optional<PackageSourceSpec>& explicit_source = std::nullopt,
-        bool skip_consent = false);
+    // `confirm_upgrade` (never `update_package`). Built and tested; the views offer no upgrade until the
+    // core supports it.
+    logos::sdk::Result<PendingRequest> requestUpgrade(std::string_view package_name,
+                                                      std::string_view from_version,
+                                                      std::string_view to_version,
+                                                      const std::optional<PackageSourceSpec>& source = std::nullopt);
 
-    // confirm_uninstall via intents_module -> remove_package via logos_package_manager.
-    OperationOutcome uninstallPackage(
-        std::string_view package_name,
-        std::string_view installed_version,
-        bool skip_consent = false);
+    // `confirm_uninstall`.
+    logos::sdk::Result<PendingRequest> requestUninstall(std::string_view package_name, std::string_view version);
 
-    // Forwards `logos_package_manager.operation_progress_event` fields into `InstallProgress`.
-    void handleOperationProgress(std::string_view progress_key,
-                                 std::string_view phase,
-                                 std::uint64_t bytes_completed,
-                                 std::uint64_t bytes_total);
+    // `invoke_intent` (App Manager's `basecamp.apps.launch`).
+    logos::sdk::Result<PendingRequest> requestIntent(std::string_view intent,
+                                                     std::span<const std::uint8_t> params_cbor = {},
+                                                     std::string_view target_provider = {});
+
+    // Pulls the outcome of a request this requester raised, once it settled (`get_intent_result` with
+    // the receipt). Answers nothing for another module's handle, or while it is still pending.
+    std::optional<SettledRequest> settle(std::string_view handle);
+    // Pulls every pending request's outcome (after `on_rearmed`, when an event may have been missed).
+    std::vector<SettledRequest> settleAll();
+
+    // `cancel_intent` for a request this requester raised.
+    logos::sdk::Result<bool> cancel(std::string_view handle);
+
+    std::vector<PendingRequest> pending() const;
+    std::optional<PendingRequest> pendingFor(std::string_view package_name) const;
 
 private:
-    std::string nextProgressKey(std::string_view package_name);
+    logos::sdk::Result<PendingRequest> remember(PendingRequest req, logos::sdk::Result<IntentTicket> ticket);
 
-    IPackageManagerClient& pm_;
+    IPackageManagerClient* pm_ = nullptr;
     IIntentsClient* intents_ = nullptr;
-    InstallProgress& progress_;
     const trust::TrustDocument* trust_doc_ = nullptr;
-    std::uint64_t seq_ = 0;
-    std::map<std::string, std::string> key_to_package_;
+    struct Held {
+        PendingRequest request;
+        std::string receipt;
+    };
+    mutable std::mutex mu_;
+    std::map<std::string, Held> held_;  // by handle
 };
+
+// Why an address is not a source a backend may request: empty when it is one.
+std::string addressRefusal(const PackageSourceSpec& source);
 
 }  // namespace logos::installer

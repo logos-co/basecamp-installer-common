@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <fstream>
 #include <set>
+#include <string_view>
+#include <utility>
 
 namespace logos::installer {
 
@@ -75,97 +77,6 @@ PackageSourceSpec decodeSource(const cbor::Value& v) {
     s.flake_ref = textOr(v, "flake_ref");
     s.attr = textOr(v, "attr");
     return s;
-}
-
-std::vector<ModuleDeclarationInfo> decodeModules(const cbor::Value* arr) {
-    std::vector<ModuleDeclarationInfo> out;
-    if (!arr || arr->kind() != cbor::Kind::Array) return out;
-    for (const auto& item : arr->items()) {
-        if (item.kind() != cbor::Kind::Map) continue;
-        ModuleDeclarationInfo m;
-        m.module_name = textOr(item, "module");
-        m.artifact_id = textOr(item, "artifact");
-        if (const auto* pc = mapField(item, "primary_contract"); pc && pc->kind() == cbor::Kind::Map) {
-            m.primary_contract_root_hex = hash::to_hex_lower(bytesOr(*pc, "schema_root"));
-        }
-        if (const auto* reqs = mapField(item, "requires"); reqs && reqs->kind() == cbor::Kind::Array) {
-            for (const auto& r : reqs->items()) {
-                if (r.kind() != cbor::Kind::Map) continue;
-                ProviderRequirementInfo pri;
-                pri.cardinality = textOr(r, "cardinality", "single");
-                if (const auto* c = mapField(r, "contract"); c && c->kind() == cbor::Kind::Map) {
-                    pri.contract_root_hex = hash::to_hex_lower(bytesOr(*c, "schema_root"));
-                }
-                m.requires_list.push_back(std::move(pri));
-            }
-        }
-        if (const auto* perms = mapField(item, "requested_permissions"); perms && perms->kind() == cbor::Kind::Array) {
-            for (const auto& p : perms->items()) {
-                if (p.kind() != cbor::Kind::Map) continue;
-                RequestedPermissionInfo rpi;
-                rpi.permission = textOr(p, "permission");
-                rpi.constraints_cbor = bytesOr(p, "constraints");
-                rpi.reason = textOr(p, "reason");
-                m.requested_permissions.push_back(std::move(rpi));
-            }
-        }
-        out.push_back(std::move(m));
-    }
-    return out;
-}
-
-InstalledPackageInput decodeInstalledRecord(const cbor::Value& rec) {
-    InstalledPackageInput inst;
-    if (const auto* id = mapField(rec, "identity"); id && id->kind() == cbor::Kind::Map) {
-        inst.name = textOr(*id, "package");
-        inst.version = textOr(*id, "version");
-    }
-    inst.variant = textOr(rec, "variant");
-    if (const auto* src = mapField(rec, "source"); src && src->kind() == cbor::Kind::Map) {
-        const auto s = decodeSource(*src);
-        inst.source_kind = s.kind;
-        inst.source_storage = s.storage;
-        inst.source_object = s.object;
-    }
-    if (const auto* sig = mapField(rec, "signer"); sig && sig->kind() == cbor::Kind::Map) {
-        inst.signer_profile = textOr(*sig, "profile");
-        inst.signer_public_key = bytesOr(*sig, "public_key");
-    }
-    if (const auto* mc = mapField(rec, "manifest_commitment"); mc && mc->kind() == cbor::Kind::Map) {
-        inst.manifest_digest = hash::to_hex_lower(bytesOr(*mc, "value_root"));
-    }
-    inst.modules = decodeModules(mapField(rec, "modules"));
-    if (const auto* arts = mapField(rec, "artifacts"); arts && arts->kind() == cbor::Kind::Array) {
-        for (const auto& a : arts->items()) {
-            if (a.kind() != cbor::Kind::Map) continue;
-            PackageArtifactInfo info;
-            info.id = textOr(a, "id");
-            info.kind = textOr(a, "kind");
-            info.local_path = textOr(a, "local_path");
-            info.blake3_hex = hash::to_hex_lower(bytesOr(a, "hash"));
-            if (info.id == kBasecampAppMetaArtifactId && !info.local_path.empty()) {
-                std::ifstream ifs(info.local_path, std::ios::binary);
-                if (ifs) {
-                    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(ifs)),
-                                                    std::istreambuf_iterator<char>());
-                    if (auto meta = parseBasecampAppMeta(bytes)) {
-                        inst.app_meta = std::move(*meta);
-                    }
-                }
-            }
-            inst.artifacts.push_back(std::move(info));
-        }
-    }
-    return inst;
-}
-
-std::optional<Failure> checkPmError(const cbor::Value& resp) {
-    if (const auto* err = mapField(resp, "error"); err && err->kind() == cbor::Kind::Map) {
-        const std::string code = textOr(*err, "code", "unknown-error");
-        const std::string msg = textOr(*err, "message");
-        return modErr(msg.empty() ? code : (code + ": " + msg));
-    }
-    return std::nullopt;
 }
 
 }  // namespace
@@ -285,387 +196,95 @@ std::vector<std::uint8_t> encodeUiCatalogMetadataCbor(const UiCatalogMetadata& m
     }));
 }
 
-// ── RoutePackageManagerClient ───────────────────────────────────────────────
-
-Result<std::vector<CatalogEntryRecord>> RoutePackageManagerClient::listPackages(
-    std::string_view package_filter) {
-    (void)timeout_ms_;
-    if (!route_) return unexpected(notReadyErr("logos_package_manager route not connected"));
-    std::vector<cbor::Entry> req;
-    if (!package_filter.empty()) {
-        req.push_back({cbor::Value::text("package"), cbor::Value::text(package_filter)});
-    }
-    auto bytes = cbor::encode(cbor::Value::map(std::move(req)));
-    auto resp_bytes = route_->call_raw("logos.package_manager.list_packages", bytes);
-    if (!resp_bytes) return unexpected(resp_bytes.error());
-    auto dec = cbor::decode(*resp_bytes);
-    if (!dec) return unexpected(modErr(dec.error().what));
-    if (auto err = checkPmError(*dec)) return unexpected(*err);
-
-    std::vector<CatalogEntryRecord> out;
-    if (const auto* pkgs = mapField(*dec, "packages"); pkgs && pkgs->kind() == cbor::Kind::Array) {
-        for (const auto& item : pkgs->items()) {
-            if (item.kind() != cbor::Kind::Map) continue;
-            CatalogEntryRecord rec;
-            if (const auto* id = mapField(item, "identity"); id && id->kind() == cbor::Kind::Map) {
-                rec.package = textOr(*id, "package");
-                rec.version = textOr(*id, "version");
-            }
-            if (const auto* src = mapField(item, "source"); src && src->kind() == cbor::Kind::Map) {
-                rec.source = decodeSource(*src);
-            }
-            out.push_back(std::move(rec));
-        }
-    }
-    return out;
-}
-
-Result<std::vector<InstalledPackageInput>> RoutePackageManagerClient::listInstalledPackages(
-    std::string_view package_filter) {
-    (void)timeout_ms_;
-    if (!route_) return unexpected(notReadyErr("logos_package_manager route not connected"));
-    std::vector<cbor::Entry> req;
-    if (!package_filter.empty()) {
-        req.push_back({cbor::Value::text("package"), cbor::Value::text(package_filter)});
-    }
-    auto bytes = cbor::encode(cbor::Value::map(std::move(req)));
-    auto resp_bytes = route_->call_raw("logos.package_manager.list_installed_packages", bytes);
-    if (!resp_bytes) return unexpected(resp_bytes.error());
-    auto dec = cbor::decode(*resp_bytes);
-    if (!dec) return unexpected(modErr(dec.error().what));
-    if (auto err = checkPmError(*dec)) return unexpected(*err);
-
-    std::vector<InstalledPackageInput> out;
-    if (const auto* pkgs = mapField(*dec, "packages"); pkgs && pkgs->kind() == cbor::Kind::Array) {
-        for (const auto& item : pkgs->items()) {
-            if (item.kind() != cbor::Kind::Map) continue;
-            out.push_back(decodeInstalledRecord(item));
-        }
-    }
-    return out;
-}
-
-Result<InspectResultRecord> RoutePackageManagerClient::inspectPackage(
-    std::string_view package,
-    std::string_view version,
-    const std::optional<PackageSourceSpec>& source) {
-    (void)timeout_ms_;
-    if (!route_) return unexpected(notReadyErr("logos_package_manager route not connected"));
-    std::vector<cbor::Entry> req;
-    if (!package.empty()) req.push_back({cbor::Value::text("package"), cbor::Value::text(package)});
-    if (!version.empty()) req.push_back({cbor::Value::text("version"), cbor::Value::text(version)});
-    if (source) req.push_back({cbor::Value::text("source"), encodeSource(*source)});
-
-    auto bytes = cbor::encode(cbor::Value::map(std::move(req)));
-    auto resp_bytes = route_->call_raw("logos.package_manager.inspect_package", bytes);
-    if (!resp_bytes) return unexpected(resp_bytes.error());
-    auto dec = cbor::decode(*resp_bytes);
-    if (!dec) return unexpected(modErr(dec.error().what));
-    if (auto err = checkPmError(*dec)) return unexpected(*err);
-
-    const auto* insp = mapField(*dec, "inspection");
-    if (!insp || insp->kind() != cbor::Kind::Map) {
-        return unexpected(modErr("inspect_package response missing 'inspection'"));
-    }
-
-    InspectResultRecord out;
-    if (const auto* sig = mapField(*insp, "signer"); sig && sig->kind() == cbor::Kind::Map) {
-        out.signing_profile = textOr(*sig, "profile");
-        out.signer_public_key = bytesOr(*sig, "public_key");
-    }
-    if (const auto* mc = mapField(*insp, "manifest_commitment"); mc && mc->kind() == cbor::Kind::Map) {
-        out.manifest_digest = hash::to_hex_lower(bytesOr(*mc, "value_root"));
-    }
-    if (const auto* mf = mapField(*insp, "manifest"); mf && mf->kind() == cbor::Kind::Map) {
-        out.package = textOr(*mf, "package");
-        out.version = textOr(*mf, "version");
-        out.modules = decodeModules(mapField(*mf, "modules"));
-        if (const auto* vars = mapField(*mf, "variants"); vars && vars->kind() == cbor::Kind::Array) {
-            for (const auto& v : vars->items()) {
-                if (v.kind() != cbor::Kind::Map) continue;
-                const std::string vid = textOr(v, "id");
-                if (!vid.empty()) out.offered_variants.push_back(vid);
-                if (const auto* arts = mapField(v, "artifacts"); arts && arts->kind() == cbor::Kind::Array) {
-                    for (const auto& a : arts->items()) {
-                        if (a.kind() != cbor::Kind::Map) continue;
-                        PackageArtifactInfo info;
-                        info.id = textOr(a, "id");
-                        info.kind = textOr(a, "kind");
-                        info.path = textOr(a, "path");
-                        info.blake3_hex = hash::to_hex_lower(bytesOr(a, "hash"));
-                        out.artifacts.push_back(std::move(info));
-                    }
-                }
-            }
-        }
-        if (const auto* deps = mapField(*mf, "dependencies"); deps && deps->kind() == cbor::Kind::Array) {
-            for (const auto& d : deps->items()) {
-                if (d.kind() != cbor::Kind::Map) continue;
-                DependencyEntry de;
-                de.name = textOr(d, "package");
-                if (const auto* reqv = mapField(d, "requirement"); reqv && reqv->kind() == cbor::Kind::Map) {
-                    const std::string kind = textOr(*reqv, "kind");
-                    const std::string ver = textOr(*reqv, "version");
-                    de.version_requirement = (kind == "exact" ? "=" : "^") + ver;
-                }
-                out.dependencies.push_back(std::move(de));
-            }
-        }
-    }
-    return out;
-}
-
-Result<InstalledPackageInput> RoutePackageManagerClient::installPackage(
-    std::string_view package,
-    std::string_view version,
-    const std::optional<PackageSourceSpec>& source,
-    std::string_view progress_key) {
-    (void)timeout_ms_;
-    if (!route_) return unexpected(notReadyErr("logos_package_manager route not connected"));
-    std::vector<cbor::Entry> req = {
-        {cbor::Value::text("package"), cbor::Value::text(package)},
-    };
-    if (!version.empty()) req.push_back({cbor::Value::text("version"), cbor::Value::text(version)});
-    if (source) req.push_back({cbor::Value::text("source"), encodeSource(*source)});
-    if (!progress_key.empty()) {
-        req.push_back({cbor::Value::text("progress_key"), cbor::Value::text(progress_key)});
-    }
-    auto bytes = cbor::encode(cbor::Value::map(std::move(req)));
-    auto resp_bytes = route_->call_raw("logos.package_manager.install_package", bytes);
-    if (!resp_bytes) return unexpected(resp_bytes.error());
-    auto dec = cbor::decode(*resp_bytes);
-    if (!dec) return unexpected(modErr(dec.error().what));
-    if (auto err = checkPmError(*dec)) return unexpected(*err);
-
-    const auto* inst = mapField(*dec, "installed");
-    if (!inst || inst->kind() != cbor::Kind::Map) {
-        return unexpected(modErr("install_package response missing 'installed'"));
-    }
-    return decodeInstalledRecord(*inst);
-}
-
-Result<InstalledPackageInput> RoutePackageManagerClient::updatePackage(
-    std::string_view package,
-    std::string_view current_version,
-    std::string_view target_version,
-    const std::optional<PackageSourceSpec>& source,
-    std::string_view progress_key) {
-    (void)timeout_ms_;
-    if (!route_) return unexpected(notReadyErr("logos_package_manager route not connected"));
-    std::vector<cbor::Entry> req = {
-        {cbor::Value::text("current"), cbor::Value::map({
-            {cbor::Value::text("package"), cbor::Value::text(package)},
-            {cbor::Value::text("version"), cbor::Value::text(current_version)},
-        })},
-    };
-    if (!target_version.empty()) {
-        req.push_back({cbor::Value::text("target_version"), cbor::Value::text(target_version)});
-    }
-    if (source) req.push_back({cbor::Value::text("source"), encodeSource(*source)});
-    if (!progress_key.empty()) {
-        req.push_back({cbor::Value::text("progress_key"), cbor::Value::text(progress_key)});
-    }
-    auto bytes = cbor::encode(cbor::Value::map(std::move(req)));
-    auto resp_bytes = route_->call_raw("logos.package_manager.update_package", bytes);
-    if (!resp_bytes) return unexpected(resp_bytes.error());
-    auto dec = cbor::decode(*resp_bytes);
-    if (!dec) return unexpected(modErr(dec.error().what));
-    if (auto err = checkPmError(*dec)) return unexpected(*err);
-
-    const auto* inst = mapField(*dec, "installed");
-    if (!inst || inst->kind() != cbor::Kind::Map) {
-        return unexpected(modErr("update_package response missing 'installed'"));
-    }
-    return decodeInstalledRecord(*inst);
-}
-
-Result<void> RoutePackageManagerClient::removePackage(
-    std::string_view package,
-    std::string_view version,
-    std::string_view progress_key) {
-    (void)timeout_ms_;
-    if (!route_) return unexpected(notReadyErr("logos_package_manager route not connected"));
-    std::vector<cbor::Entry> req = {
-        {cbor::Value::text("identity"), cbor::Value::map({
-            {cbor::Value::text("package"), cbor::Value::text(package)},
-            {cbor::Value::text("version"), cbor::Value::text(version)},
-        })},
-    };
-    if (!progress_key.empty()) {
-        req.push_back({cbor::Value::text("progress_key"), cbor::Value::text(progress_key)});
-    }
-    auto bytes = cbor::encode(cbor::Value::map(std::move(req)));
-    auto resp_bytes = route_->call_raw("logos.package_manager.remove_package", bytes);
-    if (!resp_bytes) return unexpected(resp_bytes.error());
-    auto dec = cbor::decode(*resp_bytes);
-    if (!dec) return unexpected(modErr(dec.error().what));
-    if (auto err = checkPmError(*dec)) return unexpected(*err);
-    return {};
-}
-
-// ── RouteStorageFetchClient ─────────────────────────────────────────────────
-
-Result<std::string> RouteStorageFetchClient::fetchReadiness() {
-    (void)timeout_ms_;
-    if (!route_) return unexpected(notReadyErr("storage_fetch route not connected"));
-    auto bytes = cbor::encode(cbor::Value::map({}));
-    auto resp_bytes = route_->call_raw("lcn.storage_fetch.fetch_readiness", bytes);
-    if (!resp_bytes) return unexpected(resp_bytes.error());
-    auto dec = cbor::decode(*resp_bytes);
-    if (!dec) return unexpected(modErr(dec.error().what));
-    return textOr(*dec, "readiness", "offline");
-}
-
-Result<std::uint64_t> RouteStorageFetchClient::statObject(std::span<const std::uint8_t> locator) {
-    (void)timeout_ms_;
-    if (!route_) return unexpected(notReadyErr("storage_fetch route not connected"));
-    auto bytes = cbor::encode(cbor::Value::map({
-        {cbor::Value::text("object"), cbor::Value::bytes(locator)},
-    }));
-    auto resp_bytes = route_->call_raw("lcn.storage_fetch.stat_object", bytes);
-    if (!resp_bytes) return unexpected(resp_bytes.error());
-    auto dec = cbor::decode(*resp_bytes);
-    if (!dec) return unexpected(modErr(dec.error().what));
-    if (const auto* f = mapField(*dec, "failure"); f && f->kind() == cbor::Kind::Map) {
-        return unexpected(modErr(textOr(*f, "code", "unavailable")));
-    }
-    return uintOr(*dec, "size", 0);
-}
-
-Result<std::vector<std::uint8_t>> RouteStorageFetchClient::readObject(
-    std::span<const std::uint8_t> locator, std::uint64_t offset, std::uint32_t length) {
-    (void)timeout_ms_;
-    if (!route_) return unexpected(notReadyErr("storage_fetch route not connected"));
-    auto bytes = cbor::encode(cbor::Value::map({
-        {cbor::Value::text("object"), cbor::Value::bytes(locator)},
-        {cbor::Value::text("offset"), cbor::Value::uint(offset)},
-        {cbor::Value::text("length"), cbor::Value::uint(length)},
-    }));
-    auto resp_bytes = route_->call_raw("lcn.storage_fetch.read_object", bytes);
-    if (!resp_bytes) return unexpected(resp_bytes.error());
-    auto dec = cbor::decode(*resp_bytes);
-    if (!dec) return unexpected(modErr(dec.error().what));
-    if (const auto* f = mapField(*dec, "failure"); f && f->kind() == cbor::Kind::Map) {
-        return unexpected(modErr(textOr(*f, "code", "unavailable")));
-    }
-    return bytesOr(*dec, "data");
-}
-
-// ── RouteIntentsClient ──────────────────────────────────────────────────────
-
 namespace {
 
-Result<IntentConsentResult> parseIntentSubmit(const cbor::Value& dec) {
-    if (const auto* f = mapField(dec, "failure"); f && f->kind() == cbor::Kind::Map) {
-        return unexpected(modErr(textOr(*f, "code", "failed") + ": " + textOr(*f, "detail")));
+constexpr std::uint64_t kMaxUiCatalogBytes = 16u * 1024u * 1024u;
+
+std::string errorCodeName(ErrorCode c) {
+    switch (c) {
+        case ErrorCode::Ok: return "ok";
+        case ErrorCode::MethodNotFound: return "method-not-found";
+        case ErrorCode::InvalidParams: return "invalid-params";
+        case ErrorCode::Module: return "module";
+        case ErrorCode::NotAuthorised: return "not-authorised";
+        case ErrorCode::Transport: return "transport";
+        case ErrorCode::Timeout: return "timeout";
+        case ErrorCode::VersionMismatch: return "version-mismatch";
+        case ErrorCode::NotReady: return "not-ready";
+        case ErrorCode::Cancelled: return "cancelled";
     }
-    IntentConsentResult out;
-    out.handle = textOr(dec, "handle");
-    out.receipt = textOr(dec, "receipt");
-    const std::string state = textOr(dec, "state", "pending");
-    out.approved = (state == "resolved");
-    out.resolution = out.approved ? "approved" : state;
-    return out;
+    return "module";
+}
+
+void noteFetchFailure(CatalogClient::CatalogRead& status, const FetchFailure& f) {
+    status.state = f.code == "not-ready" ? CatalogClient::CatalogRead::State::NotReady
+                                         : CatalogClient::CatalogRead::State::Failed;
+    status.code = f.code;
+    status.detail = f.detail;
+}
+
+void noteRouteFailure(CatalogClient::CatalogRead& status, const Failure& f) {
+    status.state = CatalogClient::CatalogRead::State::Failed;
+    status.code = errorCodeName(f.code);
+    status.detail = f.message.value_or("");
+}
+
+// Reads the UI catalog metadata at `locator`, once: a failure is reported as the provider gave it and
+// never retried here (a `not-ready` answer means "catalog not available yet", try later).
+std::optional<UiCatalogMetadata> readUiCatalog(IStorageFetchClient& fetch,
+                                               std::span<const std::uint8_t> locator,
+                                               CatalogClient::CatalogRead& status) {
+    auto stat = fetch.statObject(locator);
+    if (!stat) {
+        noteRouteFailure(status, stat.error());
+        return std::nullopt;
+    }
+    if (stat->failure) {
+        noteFetchFailure(status, *stat->failure);
+        return std::nullopt;
+    }
+    if (stat->size == 0 || stat->size > kMaxUiCatalogBytes) {
+        status.state = CatalogClient::CatalogRead::State::Failed;
+        status.code = "invalid-catalog";
+        status.detail = "the catalog is empty or larger than 16 MiB";
+        return std::nullopt;
+    }
+    std::vector<std::uint8_t> buf;
+    buf.reserve(static_cast<std::size_t>(stat->size));
+    std::uint64_t offset = 0;
+    while (offset < stat->size) {
+        const auto chunk_len = static_cast<std::uint32_t>(std::min<std::uint64_t>(262144u, stat->size - offset));
+        auto chunk = fetch.readObject(locator, offset, chunk_len);
+        if (!chunk) {
+            noteRouteFailure(status, chunk.error());
+            return std::nullopt;
+        }
+        if (chunk->failure) {
+            noteFetchFailure(status, *chunk->failure);
+            return std::nullopt;
+        }
+        if (chunk->data.empty()) {
+            status.state = CatalogClient::CatalogRead::State::Failed;
+            status.code = "invalid-catalog";
+            status.detail = "the catalog ended before its stated size";
+            return std::nullopt;
+        }
+        buf.insert(buf.end(), chunk->data.begin(), chunk->data.end());
+        offset += chunk->data.size();
+    }
+    std::string error;
+    auto meta = parseUiCatalogMetadataCbor(buf, &error);
+    if (!meta) {
+        status.state = CatalogClient::CatalogRead::State::Failed;
+        status.code = "invalid-catalog";
+        status.detail = error;
+        return std::nullopt;
+    }
+    status.state = CatalogClient::CatalogRead::State::Ok;
+    return meta;
 }
 
 }  // namespace
-
-Result<IntentConsentResult> RouteIntentsClient::confirmInstall(
-    std::string_view package_name,
-    std::string_view version,
-    std::string_view signer_kid,
-    const std::vector<std::string>& requested_permissions,
-    std::string_view summary) {
-    (void)timeout_ms_;
-    if (!route_) return unexpected(notReadyErr("intents_module route not connected"));
-    std::vector<cbor::Value> perms;
-    for (const auto& p : requested_permissions) perms.push_back(cbor::Value::text(p));
-    std::vector<cbor::Entry> req = {
-        {cbor::Value::text("package_name"), cbor::Value::text(package_name)},
-        {cbor::Value::text("version"), cbor::Value::text(version)},
-        {cbor::Value::text("signer_kid"), cbor::Value::text(signer_kid.empty() ? std::string_view("unknown") : signer_kid)},
-    };
-    if (!perms.empty()) req.push_back({cbor::Value::text("requested_permissions"), cbor::Value::array(std::move(perms))});
-    if (!summary.empty()) req.push_back({cbor::Value::text("summary"), cbor::Value::text(summary)});
-
-    auto bytes = cbor::encode(cbor::Value::map(std::move(req)));
-    auto resp = route_->call_raw("intents.confirm_install", bytes);
-    if (!resp) return unexpected(resp.error());
-    auto dec = cbor::decode(*resp);
-    if (!dec) return unexpected(modErr(dec.error().what));
-    return parseIntentSubmit(*dec);
-}
-
-Result<IntentConsentResult> RouteIntentsClient::confirmUpgrade(
-    std::string_view package_name,
-    std::string_view from_version,
-    std::string_view to_version,
-    std::string_view signer_kid,
-    const std::vector<std::string>& added_permissions,
-    std::string_view summary) {
-    (void)timeout_ms_;
-    if (!route_) return unexpected(notReadyErr("intents_module route not connected"));
-    std::vector<cbor::Value> perms;
-    for (const auto& p : added_permissions) perms.push_back(cbor::Value::text(p));
-    std::vector<cbor::Entry> req = {
-        {cbor::Value::text("package_name"), cbor::Value::text(package_name)},
-        {cbor::Value::text("from_version"), cbor::Value::text(from_version)},
-        {cbor::Value::text("to_version"), cbor::Value::text(to_version)},
-        {cbor::Value::text("signer_kid"), cbor::Value::text(signer_kid.empty() ? std::string_view("unknown") : signer_kid)},
-    };
-    if (!perms.empty()) req.push_back({cbor::Value::text("added_permissions"), cbor::Value::array(std::move(perms))});
-    if (!summary.empty()) req.push_back({cbor::Value::text("summary"), cbor::Value::text(summary)});
-
-    auto bytes = cbor::encode(cbor::Value::map(std::move(req)));
-    auto resp = route_->call_raw("intents.confirm_upgrade", bytes);
-    if (!resp) return unexpected(resp.error());
-    auto dec = cbor::decode(*resp);
-    if (!dec) return unexpected(modErr(dec.error().what));
-    return parseIntentSubmit(*dec);
-}
-
-Result<IntentConsentResult> RouteIntentsClient::confirmUninstall(
-    std::string_view package_name,
-    std::string_view version,
-    std::string_view summary) {
-    (void)timeout_ms_;
-    if (!route_) return unexpected(notReadyErr("intents_module route not connected"));
-    std::vector<cbor::Entry> req = {
-        {cbor::Value::text("package_name"), cbor::Value::text(package_name)},
-        {cbor::Value::text("version"), cbor::Value::text(version)},
-    };
-    if (!summary.empty()) req.push_back({cbor::Value::text("summary"), cbor::Value::text(summary)});
-
-    auto bytes = cbor::encode(cbor::Value::map(std::move(req)));
-    auto resp = route_->call_raw("intents.confirm_uninstall", bytes);
-    if (!resp) return unexpected(resp.error());
-    auto dec = cbor::decode(*resp);
-    if (!dec) return unexpected(modErr(dec.error().what));
-    return parseIntentSubmit(*dec);
-}
-
-Result<IntentConsentResult> RouteIntentsClient::invokeIntent(
-    std::string_view intent,
-    std::span<const std::uint8_t> params_cbor,
-    std::string_view target_provider) {
-    (void)timeout_ms_;
-    if (!route_) return unexpected(notReadyErr("intents_module route not connected"));
-    std::vector<cbor::Entry> req = {
-        {cbor::Value::text("intent"), cbor::Value::text(intent)},
-    };
-    if (!params_cbor.empty()) {
-        req.push_back({cbor::Value::text("params_cbor"), cbor::Value::bytes(params_cbor)});
-    }
-    if (!target_provider.empty()) {
-        req.push_back({cbor::Value::text("target_provider"), cbor::Value::text(target_provider)});
-    }
-    auto bytes = cbor::encode(cbor::Value::map(std::move(req)));
-    auto resp = route_->call_raw("intents.invoke_intent", bytes);
-    if (!resp) return unexpected(resp.error());
-    auto dec = cbor::decode(*resp);
-    if (!dec) return unexpected(modErr(dec.error().what));
-    return parseIntentSubmit(*dec);
-}
 
 // ── CatalogClient ───────────────────────────────────────────────────────────
 
@@ -678,27 +297,10 @@ Result<void> CatalogClient::refresh(IPackageManagerClient& pm,
     auto available = pm.listPackages();
     if (!available) return unexpected(available.error());
 
+    catalog_read_ = CatalogRead{};
     std::optional<UiCatalogMetadata> ui_meta;
     if (storage_fetch && !ui_catalog_locator.empty()) {
-        if (auto sz = storage_fetch->statObject(ui_catalog_locator); sz && *sz > 0 && *sz <= 16u * 1024u * 1024u) {
-            std::vector<std::uint8_t> buf;
-            buf.reserve(static_cast<std::size_t>(*sz));
-            std::uint64_t offset = 0;
-            bool ok = true;
-            while (offset < *sz) {
-                const auto chunk_len = static_cast<std::uint32_t>(std::min<std::uint64_t>(262144u, *sz - offset));
-                auto chunk = storage_fetch->readObject(ui_catalog_locator, offset, chunk_len);
-                if (!chunk || chunk->empty()) {
-                    ok = false;
-                    break;
-                }
-                buf.insert(buf.end(), chunk->begin(), chunk->end());
-                offset += chunk->size();
-            }
-            if (ok) {
-                ui_meta = parseUiCatalogMetadataCbor(buf);
-            }
-        }
+        ui_meta = readUiCatalog(*storage_fetch, ui_catalog_locator, catalog_read_);
     }
 
     rebuildRows(*available, *installed, ui_meta);
@@ -884,22 +486,36 @@ void CatalogClient::applyProgress(const InstallProgress& progress) {
     }
 }
 
-// ── Installer ───────────────────────────────────────────────────────────────
+// ── PackageRequester ────────────────────────────────────────────────────────
 
-std::string Installer::nextProgressKey(std::string_view package_name) {
-    ++seq_;
-    std::string key = "op-" + std::to_string(seq_) + "-" + std::string(package_name);
-    if (key.size() > 128) key.resize(128);
-    key_to_package_[key] = std::string(package_name);
-    return key;
+std::string addressRefusal(const PackageSourceSpec& source) {
+    if (source.kind != "lgx") return "only an lgx source can be requested";
+    if (source.storage.empty() || source.object.empty()) return "an lgx source names its storage and object";
+    if (source.storage == "local") return "a source is an address, never a file on this machine";
+    const std::string_view object(reinterpret_cast<const char*>(source.object.data()), source.object.size());
+    if (object.starts_with("file:")) return "a source is an address, never a file on this machine";
+    return {};
 }
 
-Result<ConsentPresentation> Installer::verifyPackage(
-    std::string_view package_name,
-    std::string_view version,
-    const std::optional<PackageSourceSpec>& source,
-    std::string_view from_version) {
-    auto insp = pm_.inspectPackage(package_name, version, source);
+namespace {
+
+std::optional<LgxAddress> addressOf(const std::optional<PackageSourceSpec>& source) {
+    if (!source) return std::nullopt;
+    return LgxAddress{source->storage, source->object};
+}
+
+Failure noIntents() {
+    return Failure(ErrorCode::NotReady, "intents_module is not connected: a request needs the person's consent");
+}
+
+}  // namespace
+
+Result<ConsentPresentation> PackageRequester::verifyPackage(std::string_view package_name,
+                                                            std::string_view version,
+                                                            const std::optional<PackageSourceSpec>& source,
+                                                            std::string_view from_version) {
+    if (!pm_) return unexpected(notReadyErr("logos_package_manager is not connected"));
+    auto insp = pm_->inspectPackage(package_name, version, source);
     if (!insp) return unexpected(insp.error());
 
     const trust::TrustDocument empty_doc;
@@ -919,211 +535,154 @@ Result<ConsentPresentation> Installer::verifyPackage(
     return buildConsentPresentation(pkg, insp->modules, doc, from_version, disp, desc);
 }
 
-OperationOutcome Installer::installPackage(
-    std::string_view package_name,
-    std::string_view version,
-    std::string_view repository_url,
-    const std::optional<PackageSourceSpec>& explicit_source,
-    bool skip_consent) {
-    OperationOutcome out;
-    out.package_name = std::string(package_name);
+Result<PendingRequest> PackageRequester::remember(PendingRequest req, Result<IntentTicket> ticket) {
+    if (!ticket) return unexpected(std::move(ticket).error());
+    req.handle = ticket->handle;
+    std::lock_guard<std::mutex> lock(mu_);
+    held_[ticket->handle] = Held{req, ticket->receipt};
+    return req;
+}
 
-    auto verified = verifyPackage(package_name, version, explicit_source);
-    if (!verified) {
-        const std::string msg = failMsg(verified.error());
-        progress_.markFailed(package_name, msg, repository_url);
-        out.outcome = InstallOutcome::Failed;
-        out.error = msg;
-        return out;
+Result<PendingRequest> PackageRequester::requestInstall(std::string_view package_name,
+                                                        std::string_view version,
+                                                        const std::optional<PackageSourceSpec>& source) {
+    if (!intents_) return unexpected(noIntents());
+    if (source) {
+        if (auto why = addressRefusal(*source); !why.empty()) return unexpected(Failure(ErrorCode::InvalidParams, why));
     }
-    out.consent = *verified;
-    if (verified->authenticated.blocked) {
-        out.outcome = InstallOutcome::Failed;
-        out.error = "Package blocked by trust policy";
-        progress_.markFailed(package_name, out.error, repository_url);
-        return out;
-    }
+    auto verified = verifyPackage(package_name, version, source);
+    if (!verified) return unexpected(verified.error());
+    if (verified->authenticated.blocked) return unexpected(modErr("trust-blocked: the trust policy blocks this package"));
 
-    if (!skip_consent && intents_) {
-        std::vector<std::string> perms;
-        for (const auto& p : verified->authenticated.permissions) {
-            perms.push_back(p.permission_id);
+    InstallRequestFields f;
+    f.package_name = verified->authenticated.package_name;
+    f.version = verified->authenticated.version;
+    f.signer_kid = verified->authenticated.signer_kid.empty() ? verified->authenticated.signer_fingerprint
+                                                              : verified->authenticated.signer_kid;
+    for (const auto& p : verified->authenticated.permissions) f.requested_permissions.push_back(p.permission_id);
+    f.summary = verified->untrusted_claims.claimed_description;
+    f.source = addressOf(source);
+    PendingRequest req{PendingRequest::Kind::Install, {}, f.package_name, f.version};
+    return remember(std::move(req), intents_->confirmInstall(f));
+}
+
+Result<PendingRequest> PackageRequester::requestUpgrade(std::string_view package_name,
+                                                        std::string_view from_version,
+                                                        std::string_view to_version,
+                                                        const std::optional<PackageSourceSpec>& source) {
+    if (!intents_) return unexpected(noIntents());
+    if (source) {
+        if (auto why = addressRefusal(*source); !why.empty()) return unexpected(Failure(ErrorCode::InvalidParams, why));
+    }
+    auto verified = verifyPackage(package_name, to_version, source, from_version);
+    if (!verified) return unexpected(verified.error());
+    if (verified->authenticated.blocked) return unexpected(modErr("trust-blocked: the trust policy blocks this package"));
+
+    UpgradeRequestFields f;
+    f.package_name = verified->authenticated.package_name;
+    f.from_version = std::string(from_version);
+    f.to_version = verified->authenticated.version;
+    f.signer_kid = verified->authenticated.signer_kid.empty() ? verified->authenticated.signer_fingerprint
+                                                              : verified->authenticated.signer_kid;
+    // The permissions the target asks that the installed version did not.
+    std::set<std::pair<std::string, std::string>> had;
+    if (auto installed = pm_->listInstalledPackages(package_name)) {
+        for (const auto& inst : *installed) {
+            if (inst.name != package_name || inst.version != from_version) continue;
+            for (const auto& p : extractPackagePermissions(inst.modules)) had.insert({p.permission_id, p.normalized_scope});
         }
-        auto consent_res = intents_->confirmInstall(
-            verified->authenticated.package_name,
-            verified->authenticated.version,
-            verified->authenticated.signer_kid.empty()
-                ? verified->authenticated.signer_fingerprint
-                : verified->authenticated.signer_kid,
-            perms,
-            verified->untrusted_claims.claimed_description);
-        if (!consent_res) {
-            const std::string msg = failMsg(consent_res.error());
-            out.outcome = InstallOutcome::Failed;
-            out.error = msg;
-            progress_.markFailed(package_name, msg, repository_url);
-            return out;
-        }
-        if (!consent_res->approved) {
-            out.outcome = (consent_res->resolution == "cancelled" || consent_res->resolution == "denied")
-                ? InstallOutcome::Cancelled
-                : InstallOutcome::Failed;
-            out.error = consent_res->error_message;
-            return out;
-        }
     }
-
-    const std::string key = nextProgressKey(package_name);
-    progress_.begin(package_name, verified->authenticated.version,
-                    verified->authenticated.manifest_digest, package_name, repository_url);
-    progress_.setStage(package_name, InstallStage::Installing);
-
-    auto inst = pm_.installPackage(package_name, version, explicit_source, key);
-    if (!inst) {
-        const std::string msg = failMsg(inst.error());
-        progress_.fail(package_name, msg);
-        out.outcome = InstallOutcome::Failed;
-        out.error = msg;
-        return out;
+    for (const auto& p : verified->authenticated.permissions) {
+        if (!had.contains({p.permission_id, p.normalized_scope})) f.added_permissions.push_back(p.permission_id);
     }
+    f.summary = verified->untrusted_claims.claimed_description;
+    f.source = addressOf(source);
+    PendingRequest req{PendingRequest::Kind::Upgrade, {}, f.package_name, f.to_version};
+    return remember(std::move(req), intents_->confirmUpgrade(f));
+}
 
-    progress_.finish(package_name);
-    out.outcome = InstallOutcome::Done;
-    out.installed = std::move(*inst);
+Result<PendingRequest> PackageRequester::requestUninstall(std::string_view package_name, std::string_view version) {
+    if (!intents_) return unexpected(noIntents());
+    UninstallRequestFields f{std::string(package_name), std::string(version), {}};
+    PendingRequest req{PendingRequest::Kind::Uninstall, {}, f.package_name, f.version};
+    return remember(std::move(req), intents_->confirmUninstall(f));
+}
+
+Result<PendingRequest> PackageRequester::requestIntent(std::string_view intent,
+                                                       std::span<const std::uint8_t> params_cbor,
+                                                       std::string_view target_provider) {
+    if (!intents_) return unexpected(noIntents());
+    PendingRequest req{PendingRequest::Kind::Intent, {}, {}, {}};
+    return remember(std::move(req), intents_->invokeIntent(intent, params_cbor, target_provider));
+}
+
+std::optional<SettledRequest> PackageRequester::settle(std::string_view handle) {
+    if (!intents_) return std::nullopt;
+    Held held;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = held_.find(std::string(handle));
+        if (it == held_.end()) return std::nullopt;
+        held = it->second;
+    }
+    auto outcome = intents_->getIntentResult(held.request.handle, held.receipt);
+    if (!outcome) {
+        // The handle is no longer known (a restart of intents_module cancels every waiting intent):
+        // the request is over, and failed.
+        if (outcome.error().message.value_or("").starts_with("unknown-handle")) {
+            std::lock_guard<std::mutex> lock(mu_);
+            held_.erase(held.request.handle);
+            IntentOutcomeRecord rec;
+            rec.resolved = true;
+            rec.resolution = "failed";
+            rec.error_code = "unknown-handle";
+            rec.error_message = failMsg(outcome.error());
+            return SettledRequest{held.request, rec};
+        }
+        return std::nullopt;
+    }
+    if (!outcome->resolved) return std::nullopt;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        held_.erase(held.request.handle);
+    }
+    return SettledRequest{held.request, std::move(*outcome)};
+}
+
+std::vector<SettledRequest> PackageRequester::settleAll() {
+    std::vector<SettledRequest> out;
+    for (const auto& p : pending()) {
+        if (auto s = settle(p.handle)) out.push_back(std::move(*s));
+    }
     return out;
 }
 
-OperationOutcome Installer::updatePackage(
-    std::string_view package_name,
-    std::string_view current_version,
-    std::string_view target_version,
-    std::string_view repository_url,
-    const std::optional<PackageSourceSpec>& explicit_source,
-    bool skip_consent) {
-    OperationOutcome out;
-    out.package_name = std::string(package_name);
-
-    auto verified = verifyPackage(package_name, target_version, explicit_source, current_version);
-    if (!verified) {
-        const std::string msg = failMsg(verified.error());
-        progress_.markFailed(package_name, msg, repository_url);
-        out.outcome = InstallOutcome::Failed;
-        out.error = msg;
-        return out;
+Result<bool> PackageRequester::cancel(std::string_view handle) {
+    if (!intents_) return unexpected(noIntents());
+    Held held;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = held_.find(std::string(handle));
+        if (it == held_.end()) return unexpected(Failure(ErrorCode::InvalidParams, "no such request"));
+        held = it->second;
     }
-    out.consent = *verified;
-    if (verified->authenticated.blocked) {
-        out.outcome = InstallOutcome::Failed;
-        out.error = "Package update blocked by trust policy";
-        progress_.markFailed(package_name, out.error, repository_url);
-        return out;
-    }
+    return intents_->cancelIntent(held.request.handle, held.receipt);
+}
 
-    if (!skip_consent && intents_) {
-        std::vector<std::string> perms;
-        for (const auto& p : verified->authenticated.permissions) {
-            perms.push_back(p.permission_id);
-        }
-        auto consent_res = intents_->confirmUpgrade(
-            verified->authenticated.package_name,
-            current_version,
-            verified->authenticated.version,
-            verified->authenticated.signer_kid.empty()
-                ? verified->authenticated.signer_fingerprint
-                : verified->authenticated.signer_kid,
-            perms,
-            verified->untrusted_claims.claimed_description);
-        if (!consent_res) {
-            const std::string msg = failMsg(consent_res.error());
-            out.outcome = InstallOutcome::Failed;
-            out.error = msg;
-            progress_.markFailed(package_name, msg, repository_url);
-            return out;
-        }
-        if (!consent_res->approved) {
-            out.outcome = (consent_res->resolution == "cancelled" || consent_res->resolution == "denied")
-                ? InstallOutcome::Cancelled
-                : InstallOutcome::Failed;
-            out.error = consent_res->error_message;
-            return out;
-        }
-    }
-
-    const std::string key = nextProgressKey(package_name);
-    progress_.begin(package_name, verified->authenticated.version,
-                    verified->authenticated.manifest_digest, package_name, repository_url);
-    progress_.setStage(package_name, InstallStage::Installing);
-
-    auto inst = pm_.updatePackage(package_name, current_version, target_version, explicit_source, key);
-    if (!inst) {
-        const std::string msg = failMsg(inst.error());
-        progress_.fail(package_name, msg);
-        out.outcome = InstallOutcome::Failed;
-        out.error = msg;
-        return out;
-    }
-
-    progress_.finish(package_name);
-    out.outcome = InstallOutcome::Done;
-    out.installed = std::move(*inst);
+std::vector<PendingRequest> PackageRequester::pending() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    std::vector<PendingRequest> out;
+    out.reserve(held_.size());
+    for (const auto& [_, h] : held_) out.push_back(h.request);
     return out;
 }
 
-OperationOutcome Installer::uninstallPackage(
-    std::string_view package_name,
-    std::string_view installed_version,
-    bool skip_consent) {
-    OperationOutcome out;
-    out.package_name = std::string(package_name);
-
-    if (!skip_consent && intents_) {
-        auto consent_res = intents_->confirmUninstall(package_name, installed_version, {});
-        if (!consent_res) {
-            out.outcome = InstallOutcome::Failed;
-            out.error = failMsg(consent_res.error());
-            return out;
-        }
-        if (!consent_res->approved) {
-            out.outcome = (consent_res->resolution == "cancelled" || consent_res->resolution == "denied")
-                ? InstallOutcome::Cancelled
-                : InstallOutcome::Failed;
-            out.error = consent_res->error_message;
-            return out;
-        }
+std::optional<PendingRequest> PackageRequester::pendingFor(std::string_view package_name) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (const auto& [_, h] : held_) {
+        if (!h.request.package_name.empty() && h.request.package_name == package_name) return h.request;
     }
-
-    const std::uint64_t owner = ++seq_;
-    const std::string key = nextProgressKey(package_name);
-    progress_.markRemoval(package_name, InstallStage::Uninstalling, owner);
-
-    auto rem = pm_.removePackage(package_name, installed_version, key);
-    if (!rem) {
-        const std::string msg = failMsg(rem.error());
-        progress_.clearRemoval(package_name, owner);
-        progress_.markFailed(package_name, msg);
-        out.outcome = InstallOutcome::Failed;
-        out.error = msg;
-        return out;
-    }
-
-    progress_.clearRemoval(package_name, owner);
-    out.outcome = InstallOutcome::Done;
-    return out;
-}
-
-void Installer::handleOperationProgress(std::string_view progress_key,
-                                        std::string_view phase,
-                                        std::uint64_t bytes_completed,
-                                        std::uint64_t bytes_total) {
-    auto it = key_to_package_.find(std::string(progress_key));
-    if (it == key_to_package_.end()) return;
-    const std::string& pkg = it->second;
-    const InstallStage st = stageFromPmPhase(phase);
-    if (st == InstallStage::Downloading) {
-        progress_.setDownloadProgress(pkg, bytes_completed, bytes_total);
-    } else if (st != InstallStage::None) {
-        progress_.setStage(pkg, st);
-    }
+    return std::nullopt;
 }
 
 }  // namespace logos::installer

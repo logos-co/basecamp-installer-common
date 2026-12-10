@@ -21,10 +21,8 @@ What Logos' two installer apps, App Manager and Package Manager, share with each
 | `PackageModules.h` | the package modules as the backend reaches them; the library makes no module calls of its own |
 | `IconFetcher.h` | the catalog's icons, fetched over HTTP(S), checked (PNG, size, the catalog's sha256), kept by hash, and given to the view as `data:` URLs |
 | `OnlineWatch.h` | whether this host is online, for the download notice |
-| `Installer.h` | installs, upgrades and uninstalls only what Basecamp approves; one request at a time, an install or upgrade waiting its turn asked about at once (`waits`; a `ticket` for its turn); an install or upgrade asks with the versions and optional packages picked (`versions`, `optional`) |
-| `Consent.h` | asking Basecamp to approve (`basecamp.packages.confirm_install / _upgrade / _uninstall`), raised by the backend so the answer comes back to it alone |
-| `IntentConsent.h` | `Consent` through intents_module: the request, then its result read with the receipt only the backend holds once it has settled |
-| `InstallModules.h` | the package-module calls installing makes, as the backend reaches them |
+| `core/Installer.hpp` | the reads a backend makes (`IPackageManagerClient`: list, list installed, inspect, the installed-packages watch; `IStorageFetchClient`: stat and read) and the requests it raises (`IIntentsClient`, `PackageRequester`): an install, upgrade or uninstall is a `confirm_*` to the person that the shell carries out, answered with a handle and followed to its outcome with the receipt only the backend holds. No store writes; with no intents client a request fails |
+| `core/RouteClients.hpp` | those clients over routes: the generated clients' `route_request()`, an `access` list naming only the methods and events used, the provider set, typed decoding, and a call made once more only when it did not run (G348) |
 | `Approval.h` | holding an install to the approval: the plan or file, nothing outside it, nothing missing, same signer, same release |
 | `Trust.h` | who signed a package and whether the person trusts them, the one judge Basecamp's install dialogs and the apps share (namespace `logos::trust`): Logos's keys, a catalogue release, an installed copy or a local file judged, and what a dialog shows (`summary()`). Needs ICU (below) |
 | `PackageTrust.h` | `Trust.h`'s verdict, by name, of each package `PackageModel::packagesBroughtBy()` lists: the release picked for what installs, the copy on disk for what stays (`trustOfBrought()`) |
@@ -88,41 +86,20 @@ shown.setSourceOrder(catalog.sourceOrder());
 Icons come from beside the catalog's index, over HTTP(S): the index names no
 Logos Storage copy of them yet.
 
-Installing: the backend implements `Consent` over intents_module (request,
-then the result once settled) and `InstallModules` with its typed wrappers,
-and forwards package_downloader's `downloadProgress` to the `InstallProgress`:
+Installing is the shell's. A backend asks, through intents_module, and shows
+"waiting for approval" until the request settles, then its outcome:
 
 ```cpp
-Installer installer(&modules, &consent, &progress);
-installer.setPackages(&packages);   // download sizes for the progress
-// What the screen asks for. None of these takes an approval: Basecamp's
-// answer to the installer's own confirm_* is the only one there is.
-installer.install(name, version, repositoryUrl);
-installer.upgrade(name, version, mode, repositoryUrl);
-installer.installFile(path);
-installer.uninstall({name});
-// finished(name, Done | Cancelled | Failed, error)
-// changeEnded(change): the change Basecamp approved with `change` in its
-// answer is over. Forward it to Basecamp: it ends its change on this, not on
-// finished(), which a request cancelled while waiting its turn emits too.
+RoutePackageManagerClient pm(services, {.provider = RouteProviderAddress{"package_manager", {}}});
+RouteIntentsClient intents(services, {.provider = RouteProviderAddress{"intents_module", {}}}, /*with_invoke=*/false);
+PackageRequester requests(&pm, &intents, &trust);
+intents.setEvents({.on_settled = [&](const std::string& h) { if (auto s = requests.settle(h)) show(*s); },
+                   .on_rearmed = [&] { for (auto& s : requests.settleAll()) show(s); }});
+auto asked = requests.requestInstall(name, version);   // confirm_install; answers the handle
 ```
 
-An approved catalog release is downloaded pinned, release by release; held to
-the approval; copied where only this backend writes; each copy checked to be
-the approved release and signed as approved, and the approved file when the
-approval names its SHA-256 (Basecamp does, for an unsigned release, as its root
-hash leaves its manifest out); then installed, a copy the user
-installed earlier removed only after its replacement passed those checks; and
-each install checked on disk: the approved version and root hash, in a copy
-other than Basecamp's own. An install whose call timed out, or that can't be
-read back, keeps its turn and its files until a read answers: package_manager
-runs one call at a time, so that read came after the install ended. With no
-answer, its files stay while the installer lives. A read of the installed
-packages that fails before installing installs nothing. What is on disk already as
-approved is not fetched again, except the package an upgrade names; an
-uninstall removes what Basecamp's answer names, and nothing when it names
-nothing. A local file is installed only while its SHA-256 is the one Basecamp
-approved.
+A source is an `lgx` address only, never a file on this machine. Upgrades are
+requested with `confirm_upgrade`, never `update_package`.
 
 Installing is not a transaction: a package that fails after its old copy was
 removed leaves neither, and what installed before it stays installed.

@@ -9,6 +9,11 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 option(BASECAMP_INSTALLER_BUILD_QT "Build basecamp_installer_qt Host-Shell Qt6/QML target" ON)
 option(BASECAMP_INSTALLER_BUILD_TESTS "Build unit tests" ON)
 set(BASECAMP_ICU_STATIC_DIR "" CACHE PATH "Optional prefix containing static-PIC libicu{i18n,uc,data}.a")
+set(BASECAMP_INSTALLER_CLIENTS_DIR "" CACHE PATH
+    "Generated logos_package_manager, lcn.storage_fetch and intents_module client headers (flake clientHeaders)")
+if(NOT BASECAMP_INSTALLER_CLIENTS_DIR)
+    message(FATAL_ERROR "BASECAMP_INSTALLER_CLIENTS_DIR must name the generated client headers")
+endif()
 
 find_package(LogosSdk REQUIRED)
 find_package(LogosViewModule REQUIRED)
@@ -47,6 +52,7 @@ add_library(basecamp_installer_core STATIC
     src/core/PackageRows.cpp
     src/core/PackageTrust.cpp
     src/core/RepositoryLabels.cpp
+    src/core/RouteClients.cpp
     src/core/RowState.cpp
     src/core/Semver.cpp
     src/core/Trust.cpp
@@ -76,6 +82,7 @@ target_include_directories(basecamp_installer_core
         $<INSTALL_INTERFACE:include>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/third_party/blake3
+        ${BASECAMP_INSTALLER_CLIENTS_DIR}
 )
 if(_icu_include_dirs)
     target_include_directories(basecamp_installer_core SYSTEM PUBLIC ${_icu_include_dirs})
@@ -166,6 +173,10 @@ if(BASECAMP_INSTALLER_BUILD_TESTS)
         VISIBILITY_INLINES_HIDDEN ON
     )
     target_link_libraries(tst_installer_core PRIVATE basecamp_installer_core)
+    target_include_directories(tst_installer_core PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/core
+        ${BASECAMP_INSTALLER_CLIENTS_DIR}
+    )
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(tst_installer_core PRIVATE -Wall -Wextra -Wpedantic -Werror -Wno-missing-field-initializers)
     endif()
