@@ -150,7 +150,8 @@ struct IntentTicket {
 struct IntentOutcomeRecord {
     bool resolved = false;
     bool approved = false;
-    std::string resolution;  // "approved" / "denied" / "cancelled" / "failed" / "expired"
+    std::string resolution;  // "approved" / "denied" / "cancelled" / "failed" / "expired", or "unknown":
+                             // intents_module no longer knows the request, so what was done is not known
     std::string responder;
     std::vector<std::uint8_t> result_cbor;
     std::string error_code;
@@ -337,7 +338,9 @@ public:
                                                      std::string_view target_provider = {});
 
     // Pulls the outcome of a request this requester raised, once it settled (`get_intent_result` with
-    // the receipt). Answers nothing for another module's handle, or while it is still pending.
+    // the receipt). Answers nothing for another module's handle, while it is still pending, or when the call
+    // got no answer (it is asked about again). A failure answer settles it: `unknown-handle` as "unknown"
+    // (Fable F2), any other as "failed".
     std::optional<SettledRequest> settle(std::string_view handle);
     // Pulls every pending request's outcome.
     std::vector<SettledRequest> settleAll();

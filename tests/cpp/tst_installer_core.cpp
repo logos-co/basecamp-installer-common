@@ -440,6 +440,7 @@ public:
     std::vector<std::pair<std::string, std::string>> results_asked;
     std::vector<std::string> cancelled;
     std::map<std::string, IntentOutcomeRecord> outcomes;  // by handle
+    std::map<std::string, logos::sdk::Failure> failures;  // by handle: no answer, or a failure answer
     int seq = 0;
 
     IntentTicket next() {
@@ -465,6 +466,7 @@ public:
     }
     logos::sdk::Result<IntentOutcomeRecord> getIntentResult(std::string_view handle, std::string_view receipt) override {
         results_asked.emplace_back(handle, receipt);
+        if (auto f = failures.find(std::string(handle)); f != failures.end()) return logos::sdk::unexpected(f->second);
         auto it = outcomes.find(std::string(handle));
         if (it == outcomes.end()) return IntentOutcomeRecord{};  // still pending
         return it->second;
@@ -632,6 +634,28 @@ void testRequests() {
     CHECK(settled && settled->outcome.resolution == "denied" && settled->request.package_name == "delivery-demo");
     CHECK(!req.settle("h1").has_value());     // settled once
     CHECK(!req.settle("other-module").has_value());  // another module's request
+
+    // [Fable F2] A call with no answer keeps the request; intents_module no longer knowing it is an outcome
+    // not known, never "failed"; any other failure answer settles it as failed.
+    using logos::sdk::Failure;
+    using logos::sdk::ErrorCode;
+    intents.failures[up->handle] = Failure(ErrorCode::Transport, "route ended");
+    CHECK(!req.settle(up->handle).has_value());
+    const auto held = req.pending();
+    CHECK(std::any_of(held.begin(), held.end(), [&](const PendingRequest& p) { return p.handle == up->handle; }));
+    intents.failures[up->handle] = Failure(ErrorCode::Module, "unknown-handle");
+    auto lost = req.settle(up->handle);
+    CHECK(lost && lost->outcome.resolved && !lost->outcome.approved);
+    CHECK(lost && lost->outcome.resolution == "unknown" && lost->outcome.error_code == "unknown-handle");
+    CHECK(!req.settle(up->handle).has_value());  // settled once
+    intents.failures[launch->handle] = Failure(ErrorCode::Module, "bad-request: wrong receipt");
+    auto bad = req.settle(launch->handle);
+    CHECK(bad && bad->outcome.resolution == "failed" && bad->outcome.error_code == "bad-request");
+    // A Module failure that is not an intents answer is no answer.
+    auto again = req.requestUninstall("delivery-demo", "1.0.0");
+    CHECK(again.has_value());
+    intents.failures[again->handle] = Failure(ErrorCode::Module, "provider handler failed");
+    CHECK(!req.settle(again->handle).has_value());
     CHECK(req.cancel(un->handle).has_value());
     CHECK(intents.cancelled.back() == un->handle);
     CHECK(!req.cancel("other-module").has_value());
@@ -751,6 +775,39 @@ void testIntentPollSchedule() {
     s.forget("h2");
     CHECK(!s.next().has_value());
     CHECK(s.due(at + milliseconds(60000)).empty());
+
+    // [Fable F2] Asks with no answer back off: 8 s, 16 s, then every 30 s. One round counts once; an
+    // answer brings the asking back to every 4 s; a new request to 1 s.
+    IntentPollSchedule b;
+    b.watch("h3", t0);
+    CHECK(b.due(t0 + milliseconds(1000)) == std::vector<std::string>{"h3"});
+    b.unanswered(t0 + milliseconds(1010));
+    CHECK(b.next() == t0 + milliseconds(1010 + 8000));
+    b.unanswered(t0 + milliseconds(1020));  // the same round
+    CHECK(b.next() == t0 + milliseconds(1010 + 8000));
+    auto u = t0 + milliseconds(9010);
+    CHECK(b.due(u) == std::vector<std::string>{"h3"});
+    CHECK(b.next() == u + milliseconds(8000));  // a backoff stays until the asks are answered
+    b.unanswered(u + milliseconds(10));
+    CHECK(b.next() == u + milliseconds(10 + 16000));
+    u += milliseconds(10 + 16000);
+    CHECK(b.due(u) == std::vector<std::string>{"h3"});
+    b.unanswered(u + milliseconds(10));
+    CHECK(b.next() == u + milliseconds(10 + 30000));
+    u += milliseconds(10 + 30000);
+    CHECK(b.due(u) == std::vector<std::string>{"h3"});
+    b.unanswered(u + milliseconds(10));
+    CHECK(b.next() == u + milliseconds(10 + 30000));  // never longer
+    u += milliseconds(10 + 30000);
+    CHECK(b.due(u) == std::vector<std::string>{"h3"});
+    b.answered();
+    CHECK(b.due(u + milliseconds(30000)) == std::vector<std::string>{"h3"});
+    CHECK(b.next() == u + milliseconds(30000 + 4000));
+    b.watch("h4", u + milliseconds(31000));
+    CHECK(b.next() == u + milliseconds(31000 + 1000));
+    IntentPollSchedule idle;
+    idle.unanswered(t0);  // nothing held: nothing scheduled
+    CHECK(!idle.next().has_value());
 }
 
 void testTypedDecoding() {

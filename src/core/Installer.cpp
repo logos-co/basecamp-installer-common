@@ -509,6 +509,21 @@ std::optional<LgxAddress> addressOf(const std::optional<PackageSourceSpec>& sour
     return LgxAddress{source->storage, source->object};
 }
 
+// The intents error code when intents_module answered with a failure (`records::intentsFailure`: a Module
+// failure, "<code>" or "<code>: <detail>"); none for a call that got no answer.
+std::optional<std::string> intentsAnswerCode(const Failure& f) {
+    if (f.code != ErrorCode::Module) return std::nullopt;
+    const std::string msg = f.message.value_or("");
+    const std::string code = msg.substr(0, msg.find(':'));
+    static const char* const kCodes[] = {"already-claimed", "bad-request", "cancelled",     "failed",
+                                         "not-declared",    "rate-limited", "timeout",      "unauthorised",
+                                         "unavailable",     "unknown-handle"};
+    for (const char* c : kCodes) {
+        if (code == c) return code;
+    }
+    return std::nullopt;
+}
+
 Failure noIntents() {
     return Failure(ErrorCode::NotReady, "intents_module is not connected: a request needs the person's consent");
 }
@@ -636,19 +651,22 @@ std::optional<SettledRequest> PackageRequester::settle(std::string_view handle) 
     }
     auto outcome = intents_->getIntentResult(held.request.handle, held.receipt);
     if (!outcome) {
-        // The handle is no longer known (a restart of intents_module cancels every waiting intent):
-        // the request is over, and failed.
-        if (outcome.error().message.value_or("").starts_with("unknown-handle")) {
-            std::lock_guard<std::mutex> lock(mu_);
-            held_.erase(held.request.handle);
-            IntentOutcomeRecord rec;
-            rec.resolved = true;
-            rec.resolution = "failed";
-            rec.error_code = "unknown-handle";
-            rec.error_message = failMsg(outcome.error());
-            return SettledRequest{held.request, rec};
-        }
-        return std::nullopt;
+        // No answer (no route, a transport failure): still held, asked about again.
+        const auto code = intentsAnswerCode(outcome.error());
+        if (!code) return std::nullopt;
+        // intents_module answered with a failure: the request is over. [Fable F2] A handle it no longer knows
+        // (a restart cancels every waiting intent; a settled result is kept 10 minutes) is an outcome not
+        // known, never "failed": the person may have approved, and the shell may have carried it out.
+        std::lock_guard<std::mutex> lock(mu_);
+        held_.erase(held.request.handle);
+        IntentOutcomeRecord rec;
+        rec.resolved = true;
+        rec.resolution = *code == "unknown-handle" ? "unknown" : "failed";
+        rec.error_code = *code;
+        rec.error_message = *code == "unknown-handle"
+                                ? std::string("intents_module no longer knows this request; what was done is not known")
+                                : failMsg(outcome.error());
+        return SettledRequest{held.request, rec};
     }
     if (!outcome->resolved) return std::nullopt;
     {

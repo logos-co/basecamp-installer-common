@@ -629,6 +629,19 @@ struct RouteIntentsClient::Impl {
         schedule.forget(std::string(handle));
     }
 
+    // [Fable F2] An ask with no answer backs the asking off; an answer brings it back.
+    void unanswered() {
+        {
+            std::lock_guard<std::mutex> lock(poll_mu);
+            schedule.unanswered(detail::IntentPollSchedule::Clock::now());
+        }
+        poll_cv.notify_all();
+    }
+    void answered() {
+        std::lock_guard<std::mutex> lock(poll_mu);
+        schedule.answered();
+    }
+
     void stopPolling() noexcept {
         {
             std::lock_guard<std::mutex> lock(poll_mu);
@@ -774,7 +787,10 @@ Result<IntentOutcomeRecord> RouteIntentsClient::getIntentResult(std::string_view
             return c.prepare_get_intent_result(req, t, std::forward<decltype(cb)>(cb));
         },
         "get_intent_result timed out");
-    if (!r) return unexpected(std::move(r).error());  // no answer: asked again on the schedule
+    if (!r) {  // no answer: asked again on the schedule, which backs off; the next ask opens a route again
+        impl_->unanswered();
+        return unexpected(std::move(r).error());
+    }
     if (const auto* f = std::get_if<::intents::Get_intent_result_response_AR_Map_failure>(&r->arm)) {
         impl_->forget(handle);
         return unexpected(records::intentsFailure(f->failure));
@@ -782,6 +798,7 @@ Result<IntentOutcomeRecord> RouteIntentsClient::getIntentResult(std::string_view
     const auto& s = std::get<::intents::Get_intent_result_response_AR_Map_state>(r->arm);
     IntentOutcomeRecord outcome = records::fromOutcome(s.state, s.outcome);
     if (outcome.resolved) impl_->forget(handle);
+    else impl_->answered();
     return outcome;
 }
 
