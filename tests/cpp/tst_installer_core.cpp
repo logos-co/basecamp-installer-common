@@ -655,7 +655,9 @@ void testRouteRequests() {
     CHECK(pmr.access.subscribe_events && pmr.access.subscribe_events->size() == 1u &&
           (*pmr.access.subscribe_events)[0] == P::event_root_installed_packages_changed_event);
     CHECK(!has(pmr.access.subscribe_events, P::event_root_operation_progress_event));
-    CHECK(pmr.access.publish_events && pmr.access.publish_events->empty());
+    // [Fable F1] Left out: an empty `publish_events` lets the provider deliver nothing, the watch's hint
+    // included (RUNTIME l.2923-2925, l.2937).
+    CHECK(!pmr.access.publish_events.has_value());
 
     RouteClientOptions at_store;
     at_store.provider = logos::sdk::RouteProviderAddress{"local_store", std::nullopt};

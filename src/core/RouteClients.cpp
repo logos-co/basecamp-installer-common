@@ -264,7 +264,10 @@ RouteRequest packageManagerReadRoute(const RouteClientOptions& options) {
     req.access.methods = C::access({C::method_root_inspect_package, C::method_root_list_installed_packages,
                                     C::method_root_list_packages, C::method_root_watch_installed_packages});
     req.access.subscribe_events = C::access({C::event_root_installed_packages_changed_event});
-    req.access.publish_events = std::vector<std::array<std::uint8_t, 32>>{};
+    // [SPEC RUNTIME l.2923-2925, l.2937] `publish_events` is left out (Fable F1). Both lists govern what the
+    // provider delivers to this consumer, and an empty one would refuse the watch's hint, which the Package
+    // Manager publishes in the watch call's own scope (PKG l.1744-1745). logosd's client leaves it out too,
+    // and S22's grant names methods only, so an absent list is covered (CA `accessCovers`).
     return req;
 }
 
@@ -288,7 +291,11 @@ RouteRequest intentsRequestRoute(const RouteClientOptions& options, bool with_in
                                           C::method_root_confirm_uninstall, C::method_root_get_intent_result,
                                           C::method_root_cancel_intent});
     // No `intent_resolved_event`: a broadcast no rule lets a backend receive. The client asks
-    // (`get_intent_result`, intent_poll.hpp).
+    // (`get_intent_result`, intent_poll.hpp). With no event to receive, both lists stay empty, as on the
+    // storage-fetch route (Fable F1): intents_module's events are broadcasts, checked on each subscriber's
+    // own route, so this route's empty `publish_events` refuses nothing it needs, and an empty list is
+    // covered by any grant managed mode writes, where an absent one is covered only by a grant that leaves
+    // it absent.
     req.access.subscribe_events = std::vector<std::array<std::uint8_t, 32>>{};
     req.access.publish_events = std::vector<std::array<std::uint8_t, 32>>{};
     return req;
