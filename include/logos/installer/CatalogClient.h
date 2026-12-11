@@ -17,7 +17,11 @@ class PackageModules;
 // packages and this host's variants, and the downloader's download source and
 // storage state. A load reads them in that order, and an answer that a newer
 // load overtook is dropped. A load with a read that failed changes nothing
-// but loadError().
+// but loadError(). Until one has read everything, a load that failed loads
+// again by itself, three times at most, later each time: at startup
+// package_downloader can refuse the first calls. Those loads don't touch
+// isLoading(), so the failure shown stays until loaded(), or until the
+// person's refresh() once they are spent.
 // The backend forwards the modules' events.
 class CatalogClient : public QObject {
     Q_OBJECT
@@ -71,6 +75,10 @@ public:
     // How often a storage node on its way up is asked again, in case an event
     // is lost.
     void setStoragePollInterval(int ms) { m_storagePollMs = ms; }
+    // How long a load that failed before any loaded waits to load again,
+    // one wait per try; after the last, it waits for refresh(). None: it
+    // doesn't load again.
+    void setRetryDelays(QList<int> ms) { m_retryDelaysMs = std::move(ms); }
 
 signals:
     void loadingChanged();
@@ -82,7 +90,8 @@ signals:
 
 private:
     void whenStarted(std::function<void()> then);
-    void reload();
+    void reload(bool quietly = false);
+    void retryLater();
     void applyRepositories(const QVariantList& repositories);
     void addLogosNames(const QStringList& names);
     void readDownloadSource();
@@ -94,6 +103,9 @@ private:
     PackageModel* m_model;
     QTimer* m_debounce;
     int m_storagePollMs = 2000;
+    QTimer* m_retry;
+    QList<int> m_retryDelaysMs{1000, 2000, 4000};
+    int m_retries = 0;
 
     bool m_started = false;
     bool m_starting = false;

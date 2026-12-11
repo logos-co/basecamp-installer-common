@@ -394,4 +394,130 @@ TEST(a_first_load_that_fails_says_so) {
     CHECK_EQ(client.loadError(), QString());
 }
 
+// At startup package_downloader can refuse the first calls, its start too
+// (logos-co/logos-basecamp#627). With nothing loaded, it loads again by
+// itself, with no refresh; the failure stays shown until the list comes.
+TEST(a_first_load_that_was_refused_loads_again_by_itself) {
+    FakeModules modules;
+    modules.startFails = 1;
+    modules.failing << "getCatalog";
+    PackageModel model;
+    CatalogClient client(&modules, &model);
+    client.setRetryDelays({10, 10, 10});
+    int loaded = 0, failed = 0;
+    QList<bool> states;
+    QObject::connect(&client, &CatalogClient::loaded, &client, [&] { ++loaded; });
+    // Refused twice, then it knows the caller.
+    QObject::connect(&client, &CatalogClient::loadFailed, &client, [&] {
+        if (++failed == 2) modules.failing.clear();
+    });
+    QObject::connect(&client, &CatalogClient::loadingChanged, &client,
+                     [&] { states.append(client.isLoading()); });
+    client.load();
+    CHECK(!client.hasLoaded());
+    CHECK_EQ(client.loadError(), QStringLiteral("the catalog"));
+    SPIN(200);
+    CHECK(client.hasLoaded());
+    CHECK_EQ(loaded, 1);
+    CHECK_EQ(failed, 2);
+    CHECK_EQ(client.loadError(), QString());
+    CHECK_EQ(model.rowCount(), 1);
+    CHECK_EQ(count(modules.calls, "start"), 2);
+    CHECK_EQ(count(modules.calls, "getCatalog"), 3);
+    CHECK(!modules.calls.contains("refreshCatalog"));
+    CHECK_EQ(states, (QList<bool>{true, false}));
+}
+
+TEST(each_retry_waits_longer) {
+    FakeModules modules;
+    modules.failing << "getCatalog";
+    PackageModel model;
+    CatalogClient client(&modules, &model);
+    client.setRetryDelays({10, 10000});
+    client.load();
+    SPIN(200);
+    CHECK_EQ(count(modules.calls, "getCatalog"), 2);
+}
+
+// After the last try it stops, the failure shown, and waits for Try again.
+TEST(the_retries_stop_after_the_last) {
+    FakeModules modules;
+    modules.failing << "getCatalog";
+    PackageModel model;
+    CatalogClient client(&modules, &model);
+    client.setRetryDelays({10, 10, 10});
+    client.load();
+    SPIN(300);
+    CHECK_EQ(count(modules.calls, "getCatalog"), 4);
+    CHECK(!client.hasLoaded());
+    CHECK(!client.isLoading());
+    CHECK_EQ(client.loadError(), QStringLiteral("the catalog"));
+    modules.failing.clear();
+    client.refresh();
+    CHECK(client.hasLoaded());
+}
+
+// Try again that fails too starts the waits over: the next load comes after
+// the first wait, not after the longest one reached so far.
+TEST(a_refresh_that_fails_starts_the_waits_again) {
+    FakeModules modules;
+    modules.failing << "getCatalog";
+    PackageModel model;
+    CatalogClient client(&modules, &model);
+    client.setRetryDelays({10, 10000});
+    client.load();
+    SPIN(100);
+    CHECK_EQ(count(modules.calls, "getCatalog"), 2);
+    client.refresh();
+    CHECK_EQ(count(modules.calls, "getCatalog"), 3);
+    SPIN(200);
+    CHECK_EQ(count(modules.calls, "getCatalog"), 4);
+    CHECK(!client.hasLoaded());
+}
+
+// A newer load takes over from one waiting to load again, which then can't
+// overtake it: the person's refresh, or a package event's.
+TEST(a_newer_load_cancels_a_waiting_retry) {
+    for (const bool byRefresh : {true, false}) {
+        FakeModules modules;
+        modules.failing << "getCatalog";
+        PackageModel model;
+        CatalogClient client(&modules, &model);
+        client.setDebounceInterval(1);
+        client.setRetryDelays({30});
+        client.load();
+        CHECK(!client.hasLoaded());
+        modules.failing.clear();
+        modules.hold = true;
+        modules.calls.clear();
+        if (byRefresh) client.refresh();
+        else client.onPackagesChanged();
+        SPIN(100);
+        CHECK_EQ(count(modules.calls, "getCatalog"), byRefresh ? 0 : 1);
+        modules.flush();
+        CHECK(client.hasLoaded());
+        SPIN(100);
+        CHECK_EQ(count(modules.calls, "getCatalog"), 1);
+    }
+}
+
+// Once a list is shown, a load that failed keeps it and waits for the next
+// refresh or event: no loop.
+TEST(a_failed_load_after_one_loaded_isnt_tried_again) {
+    FakeModules modules;
+    PackageModel model;
+    CatalogClient client(&modules, &model);
+    client.setRetryDelays({10});
+    client.load();
+    CHECK(client.hasLoaded());
+    int failed = 0;
+    QObject::connect(&client, &CatalogClient::loadFailed, &client, [&] { ++failed; });
+    modules.failing << "getCatalog";
+    client.refresh();
+    SPIN(100);
+    CHECK_EQ(failed, 1);
+    CHECK_EQ(count(modules.calls, "getCatalog"), 2);
+    CHECK_EQ(model.rowCount(), 1);
+}
+
 CHECK_MAIN()
