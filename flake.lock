@@ -5,17 +5,16 @@
       "locked": {
         "lastModified": 1796883135,
         "narHash": "sha256-KwelAHRVx+K6Y/C/ijmWL6d0+rY39UVXxIDc9XiR3/U=",
-        "ref": "bc-fixes/presenter-settings",
+        "owner": "dlipicar",
+        "repo": "logos-intents-module",
         "rev": "0859c57bafb6affcf38054052be7a8a54dc525bd",
-        "revCount": 52,
-        "type": "git",
-        "url": "file:///Volumes/lcn-apfs/bc-fixes/intents-module"
+        "type": "github"
       },
       "original": {
-        "ref": "bc-fixes/presenter-settings",
+        "owner": "dlipicar",
+        "repo": "logos-intents-module",
         "rev": "0859c57bafb6affcf38054052be7a8a54dc525bd",
-        "type": "git",
-        "url": "file:///Volumes/lcn-apfs/bc-fixes/intents-module"
+        "type": "github"
       }
     },
     "logos-core-nim": {

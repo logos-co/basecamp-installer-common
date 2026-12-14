@@ -20,10 +20,10 @@
       url = "github:logos-co/logos-view-module/logos-core-nim";
       inputs.logos-sdk-cpp.follows = "logos-sdk-cpp";
     };
-    # intents_module's contract and configuration, from its own repository (basecamp-fixes,
-    # bc-fixes/presenter-settings). LOCAL PIN: re-pin when it is pushed, and when G1039 moves it.
+    # intents_module's contract and configuration, from its own repository (dlipicar fork,
+    # logos-core-nim branch).
     intents-module = {
-      url = "git+file:///Volumes/lcn-apfs/bc-fixes/intents-module?ref=bc-fixes/presenter-settings&rev=0859c57bafb6affcf38054052be7a8a54dc525bd";
+      url = "github:dlipicar/logos-intents-module/0859c57bafb6affcf38054052be7a8a54dc525bd";
       flake = false;
     };
   };
