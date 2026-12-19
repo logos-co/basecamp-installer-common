@@ -46,6 +46,33 @@ VersionAvailabilityInput toAvailabilityInput(const PackageVersionInfo& v) {
     return in;
 }
 
+bool isValidQ5ViewModuleName(std::string_view name) noexcept {
+    if (name.empty() || name.size() > 64u) return false;
+    const unsigned char c0 = static_cast<unsigned char>(name[0]);
+    const bool first_ok =
+        (c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || (c0 >= '0' && c0 <= '9') || c0 == '_';
+    if (!first_ok) return false;
+    for (char ch : name) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                        c == '_' || c == '-';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+bool hasConsumerOnlyModule(const std::vector<ModuleDeclarationInfo>& modules, std::string_view name) noexcept {
+    for (const auto& m : modules) {
+        if (m.module_name == name && m.primary_contract_root_hex.empty()) return true;
+    }
+    return false;
+}
+
+std::string truncateText(std::string_view sv, std::size_t max_len) {
+    if (sv.size() <= max_len) return std::string(sv);
+    return std::string(sv.substr(0, max_len));
+}
+
 }  // namespace
 
 std::optional<BasecampAppMeta> parseBasecampAppMeta(std::span<const std::uint8_t> cbor_bytes,
@@ -111,8 +138,93 @@ std::vector<std::uint8_t> encodeBasecampAppMeta(const BasecampAppMeta& meta) {
     }));
 }
 
+std::optional<BasecampAppMeta> parseQ5ViewMeta(std::span<const std::uint8_t> cbor_bytes,
+                                               std::string* error_out) {
+    auto fail = [&](std::string msg) -> std::optional<BasecampAppMeta> {
+        if (error_out) *error_out = std::move(msg);
+        return std::nullopt;
+    };
+    if (cbor_bytes.empty() || cbor_bytes.size() > kMaxQ5ViewCborBytes) {
+        return fail("view.cbor is empty or exceeds maximum allowed size");
+    }
+    auto dec = cbor::decode(cbor_bytes);
+    if (!dec) return fail(std::string("invalid view.cbor: ") + dec.error().what);
+    if (dec->kind() != cbor::Kind::Map) return fail("view.cbor root must be a CBOR map");
+
+    const auto* entry_f = mapField(*dec, "entry");
+    const auto* title_f = mapField(*dec, "title");
+    if (!entry_f || entry_f->kind() != cbor::Kind::Text || entry_f->text_view().empty() ||
+        !title_f || title_f->kind() != cbor::Kind::Text || title_f->text_view().empty()) {
+        return fail("view.cbor missing required entry or title");
+    }
+
+    BasecampAppMeta meta;
+    meta.schema = std::string(kQ5ViewMetaSchema);
+    meta.display_name = truncateText(title_f->text_view(), 128u);
+    meta.main_qml = truncateText(entry_f->text_view(), 256u);
+    if (const auto* icon_f = mapField(*dec, "icon"); icon_f && icon_f->kind() == cbor::Kind::Text) {
+        meta.icon = truncateText(icon_f->text_view(), 256u);
+    }
+    return meta;
+}
+
+std::optional<std::string> q5ViewModuleFromArtifact(const PackageArtifactInfo& artifact) {
+    if (artifact.kind != "resource") return std::nullopt;
+    constexpr std::string_view kSuffix = "/view.cbor";
+    if (!artifact.path.empty()) {
+        // Manifest relative path: strict two-segment `<mod>/view.cbor` with forward slash only.
+        const std::string_view p = artifact.path;
+        if (p.find('\\') == std::string_view::npos && p.size() > kSuffix.size() && p.ends_with(kSuffix)) {
+            const std::string_view mod = p.substr(0, p.size() - kSuffix.size());
+            if (mod.find('/') == std::string_view::npos && isValidQ5ViewModuleName(mod)) {
+                return std::string(mod);
+            }
+        }
+        return std::nullopt;
+    }
+    if (!artifact.local_path.empty()) {
+        std::string norm = artifact.local_path;
+        for (char& c : norm) {
+            if (c == '\\') c = '/';
+        }
+        const std::string_view p = norm;
+        if (p.size() > kSuffix.size() && p.ends_with(kSuffix)) {
+            const std::string_view parent = p.substr(0, p.size() - kSuffix.size());
+            const std::size_t slash = parent.rfind('/');
+            const std::string_view mod =
+                (slash == std::string_view::npos) ? parent : parent.substr(slash + 1u);
+            if (isValidQ5ViewModuleName(mod)) return std::string(mod);
+        }
+    }
+    return std::nullopt;
+}
+
 bool isUiAppPackage(const std::vector<PackageArtifactInfo>& artifacts) noexcept {
-    return findArtifactById(artifacts, kBasecampAppMetaArtifactId) != nullptr;
+    if (findArtifactById(artifacts, kBasecampAppMetaArtifactId) != nullptr) return true;
+    try {
+        for (const auto& a : artifacts) {
+            if (q5ViewModuleFromArtifact(a).has_value()) return true;
+        }
+    } catch (...) {
+        return false;
+    }
+    return false;
+}
+
+bool isUiAppPackage(const std::vector<PackageArtifactInfo>& artifacts,
+                    const std::vector<ModuleDeclarationInfo>& modules) noexcept {
+    if (findArtifactById(artifacts, kBasecampAppMetaArtifactId) != nullptr) return true;
+    if (modules.empty()) return isUiAppPackage(artifacts);
+    try {
+        for (const auto& a : artifacts) {
+            if (const auto mod = q5ViewModuleFromArtifact(a)) {
+                if (hasConsumerOnlyModule(modules, *mod)) return true;
+            }
+        }
+    } catch (...) {
+        return false;
+    }
+    return false;
 }
 
 const PackageArtifactInfo* findArtifactById(const std::vector<PackageArtifactInfo>& artifacts,
@@ -191,7 +303,7 @@ PackageRowData buildPackageRow(const CatalogPackageInput& catalog,
         row.install_type = inst->install_type;
         row.download_source = downloadSourceOf(inst->install_type, inst->source_storage);
         row.artifacts = inst->artifacts;
-        if (isUiAppPackage(inst->artifacts)) {
+        if (isUiAppPackage(inst->artifacts, inst->modules)) {
             row.package_type = "app";
         }
         if (inst->app_meta) {
@@ -199,6 +311,7 @@ PackageRowData buildPackageRow(const CatalogPackageInput& catalog,
             if (!inst->app_meta->description.empty()) row.description = inst->app_meta->description;
             if (!inst->app_meta->category.empty()) row.category = inst->app_meta->category;
             if (!inst->app_meta->main_qml.empty()) row.main_qml = inst->app_meta->main_qml;
+            if (row.icon_url.empty() && !inst->app_meta->icon.empty()) row.icon_url = inst->app_meta->icon;
             if (!inst->app_meta->backend_module.empty()) row.module_name = inst->app_meta->backend_module;
         }
     }
@@ -228,7 +341,7 @@ PackageRowData buildLocalPackageRow(const InstalledPackageInput& installed) {
     row.name = installed.name;
     row.module_name = installed.name;
     row.display_name = installed.name;
-    row.package_type = isUiAppPackage(installed.artifacts) ? "app" : "module";
+    row.package_type = isUiAppPackage(installed.artifacts, installed.modules) ? "app" : "module";
     row.category = "General";
     if (installed.app_meta) {
         if (!installed.app_meta->display_name.empty()) row.display_name = installed.app_meta->display_name;

@@ -18,6 +18,8 @@ namespace logos::installer {
 
 inline constexpr std::string_view kBasecampAppMetaArtifactId = "basecamp-app-meta";
 inline constexpr std::string_view kBasecampAppMetaSchema = "lcn.basecamp_app_meta.v1";
+inline constexpr std::string_view kQ5ViewMetaSchema = "qt-host.presentation.1";
+inline constexpr std::size_t kMaxQ5ViewCborBytes = 4096u;
 
 struct DependencyEntry {
     std::string name;
@@ -71,9 +73,20 @@ struct BasecampAppMeta {
 std::optional<BasecampAppMeta> parseBasecampAppMeta(std::span<const std::uint8_t> cbor_bytes,
                                                     std::string* error_out = nullptr);
 std::vector<std::uint8_t> encodeBasecampAppMeta(const BasecampAppMeta& meta);
+std::optional<BasecampAppMeta> parseQ5ViewMeta(std::span<const std::uint8_t> cbor_bytes,
+                                               std::string* error_out = nullptr);
 
-// Returns true iff `artifacts` contains an entry with `id == "basecamp-app-meta"`.
+// Extracts the Q5 `<view_module>` name if `artifact` is a `kind == "resource"` entry pointing at
+// `<view_module>/view.cbor` (strict two-segment `/` on `path`, or `\`->`/` normalized suffix on
+// `local_path`) with a legal ASCII module identifier.
+std::optional<std::string> q5ViewModuleFromArtifact(const PackageArtifactInfo& artifact);
+
+// Returns true if `artifacts` declares a UI app package (either legacy `basecamp-app-meta` or a Q5
+// `<view_module>/view.cbor` resource). When `modules` is non-empty, the Q5 `<view_module>` MUST also
+// match a declared consumer-only module (`primary_contract_root_hex.empty()`).
 bool isUiAppPackage(const std::vector<PackageArtifactInfo>& artifacts) noexcept;
+bool isUiAppPackage(const std::vector<PackageArtifactInfo>& artifacts,
+                    const std::vector<ModuleDeclarationInfo>& modules) noexcept;
 const PackageArtifactInfo* findArtifactById(const std::vector<PackageArtifactInfo>& artifacts,
                                             std::string_view id) noexcept;
 

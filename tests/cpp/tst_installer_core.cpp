@@ -27,6 +27,8 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <utility>
@@ -914,6 +916,146 @@ void testTypedDecoding() {
     }
 }
 
+void testQ5ViewAppDetectionAndMeta() {
+    namespace pmg = ::logos::package_manager;
+    namespace mf = ::logos::package_manifest;
+    namespace cbor = ::logos::sdk::cbor;
+
+    // 1. Positive Q5 detection via manifest `path`, POSIX `local_path`, and Windows `local_path`.
+    const ModuleDeclarationInfo back_mod{"storage_ui_backend", "storage_ui_backend", std::string(64, 'a'), {}, {}};
+    const ModuleDeclarationInfo view_mod{"storage_ui_view", "storage_ui_view", "", {}, {}};
+    const std::vector<ModuleDeclarationInfo> q5_mods{back_mod, view_mod};
+
+    PackageArtifactInfo rel_art{"storage_ui_view-view-meta", "resource", "", "storage_ui_view/view.cbor", ""};
+    CHECK(isUiAppPackage({rel_art}));
+    CHECK(isUiAppPackage({rel_art}, q5_mods));
+
+    PackageArtifactInfo posix_art{"storage_ui_view-view-meta", "resource", "/store/r/a/storage_ui_view/view.cbor", "", ""};
+    CHECK(isUiAppPackage({posix_art}, q5_mods));
+
+    PackageArtifactInfo win_art{"storage_ui_view-view-meta", "resource", "C:\\store\\r\\a\\storage_ui_view\\view.cbor", "", ""};
+    CHECK(isUiAppPackage({win_art}, q5_mods));
+
+    // 2. Anti-spoofing negative cases (`VR-C3`).
+    // Non-resource kind rejected.
+    CHECK(!isUiAppPackage({PackageArtifactInfo{"x", "data", "", "storage_ui_view/view.cbor", ""}}, q5_mods));
+    // Traversal / multi-segment / backslash in manifest relative `path` rejected.
+    CHECK(!isUiAppPackage({PackageArtifactInfo{"x", "resource", "", "../view.cbor", ""}}));
+    CHECK(!isUiAppPackage({PackageArtifactInfo{"x", "resource", "", "a/b/view.cbor", ""}}));
+    CHECK(!isUiAppPackage({PackageArtifactInfo{"x", "resource", "", "/storage_ui_view/view.cbor", ""}}));
+    CHECK(!isUiAppPackage({PackageArtifactInfo{"x", "resource", "", "storage_ui_view\\view.cbor", ""}}));
+    CHECK(!isUiAppPackage({PackageArtifactInfo{"x", "resource", "", "-bad/view.cbor", ""}}));
+    // Spoofed `docs/view.cbor` in a pure backend package (no matching consumer-only module) rejected.
+    PackageArtifactInfo spoof_docs{"docs-meta", "resource", "", "docs/view.cbor", ""};
+    CHECK(!isUiAppPackage({spoof_docs}, {back_mod}));
+    // Spoofed `storage_ui_backend/view.cbor` where module is a provider (non-empty primary_contract) rejected.
+    PackageArtifactInfo spoof_prov{"prov-meta", "resource", "", "storage_ui_backend/view.cbor", ""};
+    CHECK(!isUiAppPackage({spoof_prov}, q5_mods));
+
+    // 3. `parseQ5ViewMeta` positive & negative checks.
+    const auto valid_view_cbor = cbor::encode(cbor::Value::map({
+        {cbor::Value::text("entry"), cbor::Value::text("Main.qml")},
+        {cbor::Value::text("icon"), cbor::Value::text("storage.png")},
+        {cbor::Value::text("title"), cbor::Value::text("Logos Storage")},
+    }));
+    const auto parsed = parseQ5ViewMeta(valid_view_cbor);
+    CHECK(parsed.has_value());
+    if (parsed) {
+        CHECK(parsed->display_name == "Logos Storage");
+        CHECK(parsed->main_qml == "Main.qml");
+        CHECK(parsed->icon == "storage.png");
+    }
+    const auto missing_title = cbor::encode(cbor::Value::map({
+        {cbor::Value::text("entry"), cbor::Value::text("Main.qml")},
+    }));
+    CHECK(!parseQ5ViewMeta(missing_title).has_value());
+    std::vector<std::uint8_t> oversize(kMaxQ5ViewCborBytes + 1u, 0xa0);
+    CHECK(!parseQ5ViewMeta(oversize).has_value());
+
+    // 4. `fromInstalledRecord` + `buildLocalPackageRow` + `buildPackageRow` (`VR-C4`), plus symlink refusal.
+    const std::filesystem::path tmp =
+        std::filesystem::temp_directory_path() / "bic_q5_view_meta_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    std::filesystem::create_directories(tmp / "storage_ui_view", ec);
+    const auto view_file = tmp / "storage_ui_view" / "view.cbor";
+    {
+        std::ofstream ofs(view_file, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(valid_view_cbor.data()),
+                  static_cast<std::streamsize>(valid_view_cbor.size()));
+    }
+
+    pmg::Installed_package_record rec;
+    rec.identity = {"logos-storage-ui", "4.0.0"};
+    rec.variant = "linux-x86_64";
+    pmg::Package_source_AR_Lgx lgx;
+    lgx.storage = "local";
+    lgx.object = std::vector<std::uint8_t>{0x01};
+    rec.source.arm = lgx;
+    rec.signer.public_key.fill(0x33);
+    rec.manifest_commitment.value_root.fill(0x44);
+
+    mf::Module_declaration m_back;
+    m_back.module = "storage_ui_backend";
+    m_back.artifact = "storage_ui_backend";
+    ::logos::schema_commitment sc;
+    sc.schema_root.fill(0x55);
+    m_back.primary_contract = sc;
+    rec.modules.push_back(m_back);
+
+    mf::Module_declaration m_view;
+    m_view.module = "storage_ui_view";
+    m_view.artifact = "storage_ui_view";
+    rec.modules.push_back(m_view);
+
+    pmg::Installed_artifact a_meta;
+    a_meta.id = "storage_ui_view-view-meta";
+    a_meta.kind = pmg::Installed_artifact_Kind::Resource;
+    a_meta.local_path = view_file.string();
+    a_meta.hash.fill(0x66);
+    rec.artifacts.push_back(a_meta);
+
+    const auto inst = records::fromInstalledRecord(rec);
+    CHECK(inst.app_meta.has_value());
+    if (inst.app_meta) {
+        CHECK(inst.app_meta->display_name == "Logos Storage");
+        CHECK(inst.app_meta->main_qml == "Main.qml");
+        CHECK(inst.app_meta->icon == "storage.png");
+        CHECK(inst.app_meta->backend_module == "storage_ui_backend");
+    }
+
+    const auto local_row = buildLocalPackageRow(inst);
+    CHECK(local_row.package_type == "app");
+    CHECK(local_row.display_name == "Logos Storage");
+    CHECK(local_row.module_name == "storage_ui_backend");
+    CHECK(local_row.icon_url == "storage.png");
+
+    CatalogPackageInput cat;
+    cat.name = "logos-storage-ui";
+    cat.package_type = "module";
+    PackageVersionInfo vi;
+    vi.version = "4.0.0";
+    cat.versions.push_back(vi);
+    const auto merged_row = buildPackageRow(cat, {{"logos-storage-ui", inst}}, {});
+    CHECK(merged_row.package_type == "app");
+    CHECK(merged_row.display_name == "Logos Storage");
+    CHECK(merged_row.module_name == "storage_ui_backend");
+    CHECK(merged_row.icon_url == "storage.png");
+
+#if !defined(_WIN32)
+    // Symlink negative control: `O_NOFOLLOW` must refuse symlinked `view.cbor`.
+    std::filesystem::create_directories(tmp / "link_case" / "storage_ui_view", ec);
+    const auto sym_file = tmp / "link_case" / "storage_ui_view" / "view.cbor";
+    std::filesystem::create_symlink(view_file, sym_file, ec);
+    if (!ec) {
+        rec.artifacts[0].local_path = sym_file.string();
+        const auto sym_inst = records::fromInstalledRecord(rec);
+        CHECK(!sym_inst.app_meta.has_value());
+    }
+#endif
+    std::filesystem::remove_all(tmp, ec);
+}
+
 }  // namespace
 
 int main() {
@@ -928,6 +1070,7 @@ int main() {
     testRouteRequests();
     testIntentPollSchedule();
     testTypedDecoding();
+    testQ5ViewAppDetectionAndMeta();
 
     if (g_failures != 0) {
         std::cerr << "INSTALLER_CORE_TESTS_FAILED: " << g_failures << " assertion(s)\n";

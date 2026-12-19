@@ -8,13 +8,117 @@
 #include "intents_module.hpp"
 #include "logos_package_manager.hpp"
 
-#include <fstream>
-#include <iterator>
+#include <algorithm>
+#include <cerrno>
 #include <optional>
 #include <string>
 #include <vector>
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
 namespace logos::installer::records {
+
+inline std::optional<std::vector<std::uint8_t>> readSmallRegularFileNoFollow(const std::string& path,
+                                                                             std::size_t max_bytes) {
+    if (path.empty() || max_bytes == 0u) return std::nullopt;
+#if defined(_WIN32)
+    const int need = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                           path.data(), static_cast<int>(path.size()), nullptr, 0);
+    if (need <= 0) return std::nullopt;
+    std::wstring wpath(static_cast<std::size_t>(need), L'\0');
+    if (::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                              path.data(), static_cast<int>(path.size()), wpath.data(), need) != need) {
+        return std::nullopt;
+    }
+    HANDLE h = ::CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                             FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return std::nullopt;
+    if (::GetFileType(h) != FILE_TYPE_DISK) {
+        ::CloseHandle(h);
+        return std::nullopt;
+    }
+    FILE_BASIC_INFO binfo{};
+    if (!::GetFileInformationByHandleEx(h, FileBasicInfo, &binfo, sizeof(binfo)) ||
+        (binfo.FileAttributes &
+         (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE)) != 0) {
+        ::CloseHandle(h);
+        return std::nullopt;
+    }
+    LARGE_INTEGER fsize{};
+    if (!::GetFileSizeEx(h, &fsize) || fsize.QuadPart < 0 ||
+        static_cast<std::uint64_t>(fsize.QuadPart) > static_cast<std::uint64_t>(max_bytes)) {
+        ::CloseHandle(h);
+        return std::nullopt;
+    }
+    std::vector<std::uint8_t> out(static_cast<std::size_t>(fsize.QuadPart));
+    std::size_t off = 0;
+    while (off < out.size()) {
+        const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(out.size() - off, 65536u));
+        DWORD got = 0;
+        if (!::ReadFile(h, out.data() + off, chunk, &got, nullptr)) {
+            ::CloseHandle(h);
+            return std::nullopt;
+        }
+        if (got == 0) break;
+        off += static_cast<std::size_t>(got);
+    }
+    ::CloseHandle(h);
+    if (off != out.size()) return std::nullopt;
+    return out;
+#else
+    const int fd = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return std::nullopt;
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        static_cast<std::uint64_t>(st.st_size) > static_cast<std::uint64_t>(max_bytes)) {
+        ::close(fd);
+        return std::nullopt;
+    }
+    std::vector<std::uint8_t> out(static_cast<std::size_t>(st.st_size));
+    std::size_t off = 0;
+    while (off < out.size()) {
+        const ssize_t n = ::read(fd, out.data() + off, out.size() - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            return std::nullopt;
+        }
+        if (n == 0) break;
+        off += static_cast<std::size_t>(n);
+    }
+    ::close(fd);
+    if (off != out.size()) return std::nullopt;
+    return out;
+#endif
+}
+
+inline bool isDeclaredConsumerOnlyModule(const std::vector<ModuleDeclarationInfo>& modules,
+                                         std::string_view name) noexcept {
+    for (const auto& m : modules) {
+        if (m.module_name == name && m.primary_contract_root_hex.empty()) return true;
+    }
+    return false;
+}
+
+inline std::string selectPairedBackendModule(const std::vector<ModuleDeclarationInfo>& modules,
+                                             std::string_view view_module) {
+    std::string fallback;
+    for (const auto& m : modules) {
+        if (m.module_name == view_module || m.module_name.empty()) continue;
+        if (m.module_name.ends_with("_backend")) return m.module_name;
+        if (fallback.empty()) fallback = m.module_name;
+    }
+    return fallback;
+}
 
 namespace pm = ::logos::package_manager;
 namespace manifest = ::logos::package_manifest;
@@ -151,6 +255,8 @@ inline InstalledPackageInput fromInstalledRecord(const pm::Installed_package_rec
     inst.signer_public_key.assign(rec.signer.public_key.begin(), rec.signer.public_key.end());
     inst.manifest_digest = hexOf(rec.manifest_commitment.value_root);
     inst.modules = fromModules(rec.modules);
+    std::string q5_view_module;
+    std::string q5_view_cbor_path;
     for (const auto& a : rec.artifacts) {
         PackageArtifactInfo info;
         info.id = a.id;
@@ -158,13 +264,25 @@ inline InstalledPackageInput fromInstalledRecord(const pm::Installed_package_rec
         info.local_path = a.local_path;
         info.blake3_hex = hexOf(a.hash);
         if (info.id == kBasecampAppMetaArtifactId && !info.local_path.empty()) {
-            std::ifstream ifs(info.local_path, std::ios::binary);
-            if (ifs) {
-                std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-                if (auto meta = parseBasecampAppMeta(bytes)) inst.app_meta = std::move(*meta);
+            if (auto bytes = readSmallRegularFileNoFollow(info.local_path, 65536u)) {
+                if (auto meta = parseBasecampAppMeta(*bytes)) inst.app_meta = std::move(*meta);
+            }
+        } else if (q5_view_cbor_path.empty() && !info.local_path.empty()) {
+            if (auto mod = q5ViewModuleFromArtifact(info);
+                mod && isDeclaredConsumerOnlyModule(inst.modules, *mod)) {
+                q5_view_module = std::move(*mod);
+                q5_view_cbor_path = info.local_path;
             }
         }
         inst.artifacts.push_back(std::move(info));
+    }
+    if (!inst.app_meta.has_value() && !q5_view_cbor_path.empty()) {
+        if (auto bytes = readSmallRegularFileNoFollow(q5_view_cbor_path, kMaxQ5ViewCborBytes)) {
+            if (auto meta = parseQ5ViewMeta(*bytes)) {
+                meta->backend_module = selectPairedBackendModule(inst.modules, q5_view_module);
+                inst.app_meta = std::move(*meta);
+            }
+        }
     }
     return inst;
 }
