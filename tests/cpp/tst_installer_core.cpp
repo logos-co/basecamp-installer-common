@@ -898,6 +898,9 @@ void testTypedDecoding() {
 
     pmg::Package_error err{pmg::Package_error_code::Package_unavailable, std::string("gone")};
     CHECK(records::packageFailure(err).message.value_or("") == "package-unavailable: gone");
+    CHECK(records::packageErrorCode(pmg::Package_error_code::Denied) == "denied");
+    pmg::Package_error denied_err{pmg::Package_error_code::Denied, std::string("consent refused")};
+    CHECK(records::packageFailure(denied_err).message.value_or("") == "denied: consent refused");
 
     // A response decoded from its CBOR by the generated codec, not by field lookups.
     pmg::List_packages_response resp;

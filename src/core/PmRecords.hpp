@@ -152,6 +152,7 @@ inline std::string installedArtifactKind(pm::Installed_artifact_Kind k) {
 inline std::string packageErrorCode(pm::Package_error_code c) {
     switch (c) {
         case pm::Package_error_code::Artifact_integrity_failed: return "artifact-integrity-failed";
+        case pm::Package_error_code::Denied: return "denied";
         case pm::Package_error_code::Dependency_unavailable: return "dependency-unavailable";
         case pm::Package_error_code::Incompatible_platform: return "incompatible-platform";
         case pm::Package_error_code::Invalid_package: return "invalid-package";
