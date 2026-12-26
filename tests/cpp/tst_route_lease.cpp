@@ -7,8 +7,8 @@
 // - R7: a call refused with NOT_AUTHORISED or NOT_READY, at its preparation or in its answer, runs once more on
 //   another handle; one answered TRANSPORT_ERROR never does, so a `confirm_install` never asks the person twice.
 // - R6: the Package Manager's watch, which only waits, renews through its lease and stays on its handle. It moves,
-//   with the hint's subscription, when the lease has another one: after a session that was not continued, and on the
-//   new route after the first one's end.
+//   with the hint's subscription, when the lease has another one: after a session that was not continued, after the
+//   handle's own end on the same route (R4), and on the new route after the first one's end.
 // - A closed client closes its routes and calls nothing.
 #include <logos/installer/core/RouteClients.hpp>
 
@@ -197,7 +197,7 @@ void testWatchFollowsTheLease() {
     CHECK(eventually([&] { return changed.load() == 3; }));
 
     // The next renewal makes a new handle beside the live one: the watch and the subscription move to it.
-    st.rc.replace_next();
+    st.rc.replace_next(0);
     st.rc.advance(46'000);
     CHECK(eventually([&] { return st.rc.handle(1).holds(kWatch) && st.rc.handle(1).subscriptions() == 1; }));
     CHECK(st.rc.renews.load() == 2);
@@ -208,22 +208,42 @@ void testWatchFollowsTheLease() {
     st.rc.handle(1).deliver({}, hint);
     CHECK(eventually([&] { return changed.load() == 5; }));
 
+    // The renewal after it is a plain one: it moves the end of the new handle, and not of the one left behind.
+    st.rc.advance(2'000);
+    CHECK(eventually([&] { return st.rc.handle(1).ends_at.load() == kT0 + 174'000; }));
+    CHECK(st.rc.handle(0).ends_at.load() == kT0 + 116'000);
+    CHECK(st.rc.renews.load() == 3);
+
     // The old handle's end changes nothing: no new route, no other watch.
     st.rc.handle(0).end(LOGOS_ERR_NOT_AUTHORISED);
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     CHECK(st.rc.establishes.load() == 1);
+    CHECK(st.rc.renews.load() == 3);
     CHECK(st.rc.handle(1).count(kWatch) == 1);
     CHECK(ranOn(st, kWatch) == (std::vector<std::size_t>{0, 1}));
 
+    // The end of the handle that the watch is on, while its route lives: the lease renews and makes another one, and
+    // the watch and the subscription move to it. No route is opened (R4).
+    st.rc.handle(1).end(LOGOS_ERR_TRANSPORT);
+    CHECK(eventually([&] { return st.rc.handle(2).holds(kWatch) && st.rc.handle(2).subscriptions() == 1; }));
+    CHECK(st.rc.renews.load() == 4);
+    CHECK(st.rc.establishes.load() == 1);
+    CHECK(st.rc.handle(2).route_id == st.rc.handle(1).route_id);
+    CHECK(st.rc.handle(1).cancelled(kWatch));
+    CHECK(ranOn(st, kWatch) == (std::vector<std::size_t>{0, 1, 2}));
+    CHECK(eventually([&] { return changed.load() == 6; }));
+    st.rc.handle(2).deliver({}, hint);
+    CHECK(eventually([&] { return changed.load() == 7; }));
+
     // Past the route's end the renewal is refused: the lease opens a new route, and the watch moves there (R4).
     st.rc.advance(200'000);
-    CHECK(eventually([&] { return st.rc.handle(2).holds(kWatch) && st.rc.handle(2).subscriptions() == 1; }));
+    CHECK(eventually([&] { return st.rc.handle(3).holds(kWatch) && st.rc.handle(3).subscriptions() == 1; }));
     CHECK(st.rc.establishes.load() == 2);
-    CHECK(st.rc.handle(1).cancelled(kWatch));
-    CHECK(st.rc.handle(1).subscriptions() == 0);
-    CHECK(ranOn(st, kWatch) == (std::vector<std::size_t>{0, 1, 2}));
-    client.stopWatching();
     CHECK(st.rc.handle(2).cancelled(kWatch));
+    CHECK(st.rc.handle(2).subscriptions() == 0);
+    CHECK(ranOn(st, kWatch) == (std::vector<std::size_t>{0, 1, 2, 3}));
+    client.stopWatching();
+    CHECK(st.rc.handle(3).cancelled(kWatch));
 }
 
 void testClosed() {
