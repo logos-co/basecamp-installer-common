@@ -211,7 +211,9 @@ void testWatchFollowsTheLease() {
     st.rc.handle(1).deliver({}, hint);
     CHECK(eventually([&] { return changed.load() == 5; }));
 
-    // The renewal after it is a plain one: it moves the end of the new handle, and not of the one left behind.
+    // The renewal after it is a plain one: it moves the end of the new handle, and not of the one left behind. 2 s are
+    // enough: the last renewal moved nothing for the lease, so it is due at once, after a pause of a quarter of the 4 s
+    // that are left.
     st.rc.advance(2'000);
     CHECK(eventually([&] { return st.rc.handle(1).ends_at.load() == kT0 + 174'000; }));
     CHECK(st.rc.handle(0).ends_at.load() == kT0 + 116'000);

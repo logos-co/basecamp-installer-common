@@ -199,9 +199,9 @@ RouteRequest packageManagerReadRoute(const RouteClientOptions& options) {
     req.access.methods = C::access({C::method_root_inspect_package, C::method_root_list_installed_packages,
                                     C::method_root_list_packages, C::method_root_watch_installed_packages});
     req.access.subscribe_events = C::access({C::event_root_installed_packages_changed_event});
-    // [SPEC RUNTIME l.2923-2925, l.2937] `publish_events` is left out (Fable F1). Both lists govern what the
+    // [SPEC RUNTIME l.3133-3135, l.3147] `publish_events` is left out (Fable F1). Both lists govern what the
     // provider delivers to this consumer, and an empty one would refuse the watch's hint, which the Package
-    // Manager publishes in the watch call's own scope (PKG l.1744-1745). logosd's client leaves it out too,
+    // Manager publishes in the watch call's own scope (PKG l.1760-1761). logosd's client leaves it out too,
     // and S22's grant names methods only, so an absent list is covered (CA `accessCovers`).
     return req;
 }
@@ -385,7 +385,8 @@ struct RoutePackageManagerClient::Impl {
             }
             if (answered && !watch->result && retrySafe(watch->result.error().code)) refused = *route;
             // A watch that ended at once (a refusal, the per-caller cap, a hint that the Runtime ends again and again)
-            // waits longer before the next.
+            // waits longer before the next. One that lived 5 s or more is followed at once: so at most one new watch
+            // every 5 s, also when each of them ends that way.
             if (std::chrono::steady_clock::now() - started < std::chrono::seconds(5)) {
                 if (waitFor(backoff)) return;
                 backoff = std::min(backoff * 2, max_backoff);

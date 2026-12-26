@@ -405,7 +405,7 @@ struct Rc {
                 exp = now.load() + validity;
                 expiry[id] = *exp;
             }
-            const bool replaced = replace == id;
+            const bool replaced = !replace.empty() && replace == id;
             if (replaced) replace.clear();
             for (Handle& h : handles) {
                 if (h.route_id != id) continue;
