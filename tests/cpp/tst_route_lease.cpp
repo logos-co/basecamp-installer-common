@@ -9,6 +9,8 @@
 // - R6: the Package Manager's watch, which only waits, renews through its lease and stays on its handle. It moves,
 //   with the hint's subscription, when the lease has another one: after a session that was not continued, after the
 //   handle's own end on the same route (R4), and on the new route after the first one's end.
+// - The hint's subscription ended by the Runtime, on a handle that lives, starts a new watch: after a pause, and after
+//   a longer one each time it is refused, so never in a busy loop. The client's own stop starts none.
 // - A closed client closes its routes and calls nothing.
 #include <logos/installer/core/RouteClients.hpp>
 
@@ -17,6 +19,7 @@
 #include "route_lease_mock.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <iostream>
 
 namespace {
@@ -246,6 +249,72 @@ void testWatchFollowsTheLease() {
     CHECK(st.rc.handle(3).cancelled(kWatch));
 }
 
+void testTheRuntimeEndsTheHint() {
+    std::cout << "[lease] A hint's subscription that the Runtime ends is made again, after a pause...\n";
+    using Clock = std::chrono::steady_clock;
+    const auto hint = ok(pm::Installed_packages_changed_event{}).bytes;
+    Stage st(0);  // a route without an end, so that no renewal moves the watch
+    st.rc.set_respond([](std::string_view m, std::size_t) { return m == kWatch ? held() : fail(LOGOS_ERR_MODULE); });
+    RoutePackageManagerClient client(::logos::sdk::Services{}, optionsOn(st));
+    std::atomic<int> changed{0};
+    CHECK(client.watchInstalledPackages([&] { changed.fetch_add(1); }).has_value());
+    CHECK(eventually([&] { return st.rc.handle(0).holds(kWatch) && changed.load() == 1; }));
+
+    // Ended once: after the first pause (1 s) a new subscription and a new call on the same handle, and a new query.
+    const auto first = Clock::now();
+    st.rc.handle(0).end_subscriptions(LOGOS_ERR_NOT_AUTHORISED);
+    CHECK(eventually([&] { return st.rc.handle(0).count(kWatch) == 2 && st.rc.handle(0).holds(kWatch); }));
+    CHECK(Clock::now() - first >= std::chrono::milliseconds(900));
+    CHECK(st.rc.handle(0).cancelled(kWatch));
+    CHECK(st.rc.handle(0).subscriptions() == 1);
+    CHECK(st.rc.subscribes.load() == 2);
+    CHECK(st.rc.renews.load() == 0);
+    CHECK(st.rc.handle_count() == 1);
+    CHECK(eventually([&] { return changed.load() == 2; }));
+    st.rc.handle(0).deliver({}, hint);
+    CHECK(eventually([&] { return changed.load() == 3; }));
+
+    // Ended and then refused, as when the authority to receive the event is gone: tried again after 2 s, with no call
+    // that would wait for hints that cannot come.
+    const auto second = Clock::now();
+    st.rc.subscribe_code.store(LOGOS_ERR_NOT_AUTHORISED);
+    st.rc.handle(0).end_subscriptions(LOGOS_ERR_NOT_AUTHORISED);
+    CHECK(eventually([&] { return st.rc.subscribes.load() == 3; }));
+    CHECK(Clock::now() - second >= std::chrono::milliseconds(1900));
+    CHECK(st.rc.handles_with(kWatch) == std::vector<std::size_t>{0});
+    CHECK(st.rc.handle(0).count(kWatch) == 2);
+    CHECK(!st.rc.handle(0).holds(kWatch));
+
+    // The next pause is 4 s. A stop ends it, and nothing starts again.
+    const auto stop = Clock::now();
+    client.stopWatching();
+    CHECK(Clock::now() - stop < std::chrono::milliseconds(3000));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(st.rc.subscribes.load() == 3);
+    CHECK(st.rc.establishes.load() == 1);
+    CHECK(changed.load() == 3);
+}
+
+void testAStopStartsNoWatch() {
+    std::cout << "[lease] The client's own stop ends the hint's subscription and starts no watch...\n";
+    Stage st(60'000);
+    st.rc.set_respond([](std::string_view m, std::size_t) { return m == kWatch ? held() : fail(LOGOS_ERR_MODULE); });
+    RoutePackageManagerClient client(::logos::sdk::Services{}, optionsOn(st));
+    CHECK(client.watchInstalledPackages([] {}).has_value());
+    CHECK(eventually([&] { return st.rc.handle(0).holds(kWatch); }));
+    client.stopWatching();
+    CHECK(st.rc.handle(0).cancelled(kWatch));
+    CHECK(st.rc.handle(0).subscriptions() == 0);
+
+    // A watch started anew is that one alone: the first one's end is not taken for its own.
+    CHECK(client.watchInstalledPackages([] {}).has_value());
+    CHECK(eventually([&] { return st.rc.handle(0).count(kWatch) == 2 && st.rc.handle(0).holds(kWatch); }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(st.rc.subscribes.load() == 2);
+    CHECK(st.rc.handle(0).count(kWatch) == 2);
+    CHECK(st.rc.handle(0).subscriptions() == 1);
+}
+
 void testClosed() {
     std::cout << "[lease] A closed client closes its routes and calls nothing...\n";
     Stage st(60'000);
@@ -267,6 +336,8 @@ int main() {
     testDeadline();
     testRetryOnlyWhatNeverRan();
     testWatchFollowsTheLease();
+    testTheRuntimeEndsTheHint();
+    testAStopStartsNoWatch();
     testClosed();
 
     if (g_failures != 0) {

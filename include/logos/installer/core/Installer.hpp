@@ -103,10 +103,11 @@ public:
         std::string_view version,
         const std::optional<PackageSourceSpec>& source = std::nullopt) = 0;
 
-    // `watch_installed_packages` + `installed_packages_changed_event` [SPEC PKG l.1744-1745]: the event
+    // `watch_installed_packages` + `installed_packages_changed_event` [SPEC PKG l.1760-1761]: the event
     // comes only through the watch's own call. `on_changed` runs, off the SDK's threads, after each event
-    // and after each new watch that replaces one that ended; the caller queries again. A watch that
-    // could not start is retried later; `stopWatching` ends it.
+    // and after each new watch that replaces one that ended; the caller queries again. A watch whose
+    // events the Runtime ends is one that ended. A watch that could not start is retried later;
+    // `stopWatching` ends it.
     virtual logos::sdk::Result<void> watchInstalledPackages(std::function<void()> on_changed) = 0;
     virtual void stopWatching() noexcept = 0;
 };

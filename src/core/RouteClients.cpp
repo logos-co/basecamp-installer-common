@@ -279,9 +279,12 @@ struct RoutePackageManagerClient::Impl {
         return current && current->route_id() != rid;
     }
 
-    // [SPEC PKG l.1744-1745] Keeps one `watch_installed_packages` call pending, with the
+    // [SPEC PKG l.1760-1761] Keeps one `watch_installed_packages` call pending, with the
     // `installed_packages_changed_event` subscription on its route's handle (the hint is published in the
-    // watch call's own scope), and starts another when it ends, or on the lease's new handle once it renews.
+    // watch call's own scope), and starts another when it ends, or on another handle once the lease has one.
+    // The Runtime can end the subscription alone, and leave the handle and the call: when the consumer may no longer
+    // receive the event [SPEC RUNTIME l.961; SPEC INTERFACE l.1482-1483], or at a delivery bound. No hint comes then,
+    // so that end counts as the watch's: both start again, after the same pauses.
     void watchLoop() {
         auto backoff = std::chrono::milliseconds(1000);
         const auto max_backoff = std::chrono::milliseconds(30000);
@@ -303,9 +306,25 @@ struct RoutePackageManagerClient::Impl {
                 continue;
             }
             const std::uint64_t rid = route->route_id();
+            // This watch's own, so that a late callback of an earlier one ends nothing here. Under `watch_mu`.
+            struct Watch {
+                bool done = false;        // the call has its answer
+                bool hint_ended = false;  // the subscription's own end, not an `unsubscribe` nor a handle's end
+                Result<pm::Watch_installed_packages_response> result =
+                    unexpected(Failure(ErrorCode::Cancelled, "watch not finished"));
+                bool over() const { return done || hint_ended; }
+            };
+            auto watch = std::make_shared<Watch>();
             LogosPackageManagerClient client(*route);
             auto sub = client.subscribe_installed_packages_changed_event(
-                [this](const pm::Installed_packages_changed_event&) { notifyChanged(); });
+                [this](const pm::Installed_packages_changed_event&) { notifyChanged(); },
+                [this, watch](ErrorCode) {
+                    {
+                        std::lock_guard<std::mutex> lock(watch_mu);
+                        watch->hint_ended = true;
+                    }
+                    watch_cv.notify_all();
+                });
             if (!sub) {
                 if (retrySafe(sub.error().code)) refused = *route;
                 if (waitFor(backoff)) return;
@@ -313,19 +332,13 @@ struct RoutePackageManagerClient::Impl {
                 continue;
             }
 
-            struct Done {
-                bool done = false;
-                Result<pm::Watch_installed_packages_response> result =
-                    unexpected(Failure(ErrorCode::Cancelled, "watch not finished"));
-            };
-            auto done = std::make_shared<Done>();
             auto prepared = client.prepare_watch_installed_packages(
                 pm::Watch_installed_packages_request{}, std::nullopt,
-                [this, done](Result<pm::Watch_installed_packages_response> r) {
+                [this, watch](Result<pm::Watch_installed_packages_response> r) {
                     {
                         std::lock_guard<std::mutex> lock(watch_mu);
-                        done->result = std::move(r);
-                        done->done = true;
+                        watch->result = std::move(r);
+                        watch->done = true;
                     }
                     watch_cv.notify_all();
                 });
@@ -347,20 +360,22 @@ struct RoutePackageManagerClient::Impl {
             // A change may have come while no watch was pending: the caller queries again.
             notifyChanged();
             const auto started = std::chrono::steady_clock::now();
+            bool answered = false;
             bool stopping = false;
             bool moved = false;
             {
                 std::unique_lock<std::mutex> lock(watch_mu);
-                while (!watch_stop && !done->done && !moved) {
-                    if (watch_cv.wait_for(lock, tick, [&] { return watch_stop || done->done; })) break;
+                while (!watch_stop && !watch->over() && !moved) {
+                    if (watch_cv.wait_for(lock, tick, [&] { return watch_stop || watch->over(); })) break;
                     lock.unlock();
                     moved = movedFrom(rid);
                     lock.lock();
                 }
-                stopping = watch_stop && !done->done;
-                moved = moved && !done->done;
+                answered = watch->done;
+                stopping = watch_stop && !answered;
+                moved = moved && !answered;
             }
-            if (stopping || moved) prepared->cancel();
+            if (!answered) prepared->cancel();
             prepared->release();
             (void)sub->unsubscribe();
             if (stopping) return;
@@ -368,8 +383,9 @@ struct RoutePackageManagerClient::Impl {
                 backoff = std::chrono::milliseconds(1000);
                 continue;  // at once, on the new handle
             }
-            if (!done->result && retrySafe(done->result.error().code)) refused = *route;
-            // A watch that ended at once (a refusal, the per-caller cap) waits longer before the next.
+            if (answered && !watch->result && retrySafe(watch->result.error().code)) refused = *route;
+            // A watch that ended at once (a refusal, the per-caller cap, a hint that the Runtime ends again and again)
+            // waits longer before the next.
             if (std::chrono::steady_clock::now() - started < std::chrono::seconds(5)) {
                 if (waitFor(backoff)) return;
                 backoff = std::min(backoff * 2, max_backoff);
