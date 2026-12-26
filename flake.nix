@@ -5,15 +5,16 @@
     # logos-sdk-cpp: generated clients carry their contract root and schema response
     # (`route_request()`, master 30b904e), request keys are 128 random bits (G339), and each client
     # carries its methods' and events' declaration roots for a route's `access` (master 90b53b9), and
-    # the route lease (`RouteLease`, master 7b55e84, on logos-sdk-common 3686c61: docs/ROUTE-LEASE.md).
+    # the route lease (`RouteLease`; logos-sdk-common docs/ROUTE-LEASE.md), whose renewal keeps the
+    # handle since master 87aeb0b.
     # logos-sdk-common is the one it pins.
-    logos-sdk-cpp.url = "github:logos-co/logos-sdk-cpp/226ea98ef0c185d613a346f07e22329008a4c0f3";
+    logos-sdk-cpp.url = "github:logos-co/logos-sdk-cpp/8bae99a30154625f6146d8159cd5553176cf4ea1";
     logos-sdk-common.follows = "logos-sdk-cpp/logos-sdk-common";
     nixpkgs.follows = "logos-sdk-cpp/nixpkgs";
     # The Package Manager's contract (spec App A) and its supporting manifest types, as core mirrors
     # them; only the mirror files are read. The apps pin the same core revision.
     logos-core-nim = {
-      url = "github:logos-co/logos-core-nim/f1f4a70028a7437799f957b1b5720422062f7bb6";
+      url = "github:logos-co/logos-core-nim/e35ac5bf049ae93f2849d9071311e5ae782f1665";
       flake = false;
     };
     logos-view-module = {

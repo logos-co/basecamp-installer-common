@@ -6,8 +6,10 @@
 // only); a change goes to all five.
 //
 // - A route ends at its `expires_at`: the clock the test moves, plus `validity` at the open or the renewal. A renewal
-//   after it is refused with NOT_AUTHORISED [SPEC RUNTIME l.3094]; so is a call on a handle past the end it was made
-//   with, which a renewal does not move [SPEC RUNTIME l.3337-3338] (ROUTE-LEASE R10).
+//   after it is refused with NOT_AUTHORISED [SPEC RUNTIME l.3094]; so is a call on a handle past its end. A renewal is
+//   applied to the route's live handles, whose end moves with it [SPEC RUNTIME l.3588] (ROUTE-LEASE R2, R10).
+// - After `replace_next()` one renewal answers as for a remote session that was not continued: the live handle keeps
+//   its end, and the answer's descriptor makes a new one [SPEC RUNTIME l.3590].
 // - Each materialization is a handle of its own, in order: `handle(i)`.
 // - A call prepared on a handle is answered on the mock's own thread once submitted, from `respond(method, handle)`:
 //   a status and the response bytes, or held until the test answers it (`answer_held`) or the caller cancels it.
@@ -93,7 +95,7 @@ struct Handle {
     Rc* rc = nullptr;
     std::size_t index = 0;
     std::string route_id;
-    std::optional<std::uint64_t> session_end;  // the route's end when it was made [SPEC RUNTIME l.3337-3338]
+    std::atomic<std::uint64_t> ends_at{UINT64_MAX};  // its route's end when it was made or last renewed
     std::atomic<int> code{LOGOS_OK};           // a status every preparation on it is refused with
     std::atomic<int> released{0};
     std::mutex mu;
@@ -185,8 +187,9 @@ struct Handle {
     inline bool answer_held(std::string_view method, Answer a);
 };
 
-inline void write_record(sdk::cbor::Writer& w, const std::string& id, std::optional<std::uint64_t> expires_at) {
-    w.map(expires_at.has_value() ? 4u : 3u);  // deterministic order: shorter keys first
+inline void write_record(sdk::cbor::Writer& w, const std::string& id, std::optional<std::uint64_t> expires_at,
+                         bool descriptor = false) {
+    w.map(3u + (expires_at.has_value() ? 1u : 0u) + (descriptor ? 1u : 0u));  // deterministic order: shorter keys first
     w.text("route");
     w.text(id);
     w.text("state");
@@ -196,6 +199,10 @@ inline void write_record(sdk::cbor::Writer& w, const std::string& id, std::optio
     if (expires_at.has_value()) {
         w.text("expires_at");
         w.uint(*expires_at);
+    }
+    if (descriptor) {
+        w.text("invocation");
+        w.map(0);
     }
 }
 
@@ -278,6 +285,7 @@ struct Rc {
     std::mutex mu;
     std::function<Answer(std::string_view method, std::size_t handle)> respond;  // under `mu`
     std::map<std::string, std::uint64_t> expiry;  // route id -> expires_at
+    bool replace = false;                         // `replace_next`
     std::map<std::string, bool> closed;
     std::deque<Handle> handles;  // every materialization, in order
     std::deque<Call> rc_calls;   // the prepared Runtime Control calls (a confined lease's), never answered here
@@ -288,6 +296,11 @@ struct Rc {
     explicit Rc(std::uint64_t validity_ms = 60'000u) : validity(validity_ms) {}
 
     void advance(std::uint64_t ms) { now.fetch_add(ms); }
+    // The next renewal makes a new handle beside the live one.
+    void replace_next() {
+        std::lock_guard<std::mutex> lock(mu);
+        replace = true;
+    }
     void set_respond(std::function<Answer(std::string_view, std::size_t)> fn) {
         std::lock_guard<std::mutex> lock(mu);
         respond = std::move(fn);
@@ -359,9 +372,21 @@ struct Rc {
                 exp = now.load() + validity;
                 expiry[id] = *exp;
             }
-            w.map(1);
+            const bool replaced = std::exchange(replace, false);
+            if (!replaced && exp.has_value()) {
+                for (Handle& h : handles) {
+                    if (h.route_id == id && now.load() < h.ends_at.load()) h.ends_at.store(*exp);
+                }
+            }
+            w.map(replaced ? 2u : 1u);
             w.text("route");
-            write_record(w, id, exp);
+            write_record(w, id, exp, replaced);
+            if (replaced) {
+                w.text("session");
+                w.map(1);
+                w.text("outcome");
+                w.text("not-continued");
+            }
             return {LOGOS_OK, out};
         }
         if (method == "close_route") {
@@ -467,7 +492,7 @@ struct Rc {
         return &v;
     }
 
-    // A preparation on `h`: refused with NOT_AUTHORISED past the end it was made with, else a call of its own.
+    // A preparation on `h`: refused with NOT_AUTHORISED past its end, else a call of its own.
     static logos_result_t answer_ok_or_expired(Handle& h, const char* method, const std::uint8_t* p, std::size_t n,
                                                const logos_async_callbacks_t* cbs, logos_async_call_t* out);
 
@@ -498,7 +523,7 @@ struct Rc {
                 h.rc = self;
                 h.index = self->handles.size() - 1;
                 h.route_id = route_id;
-                if (auto e = self->expiry.find(route_id); e != self->expiry.end()) h.session_end = e->second;
+                if (auto e = self->expiry.find(route_id); e != self->expiry.end()) h.ends_at.store(e->second);
                 *out = logos_route_handle_t{route_vtable(), &h};
                 return answer_ok();
             },
@@ -529,7 +554,7 @@ struct Rc {
 
 inline logos_result_t Rc::answer_ok_or_expired(Handle& h, const char* method, const std::uint8_t* p, std::size_t n,
                                                const logos_async_callbacks_t* cbs, logos_async_call_t* out) {
-    if (h.rc != nullptr && h.session_end.has_value() && h.rc->now.load() >= *h.session_end) {
+    if (h.rc != nullptr && h.rc->now.load() >= h.ends_at.load()) {
         return answer_code(LOGOS_ERR_NOT_AUTHORISED);
     }
     std::lock_guard<std::mutex> lock(h.mu);
