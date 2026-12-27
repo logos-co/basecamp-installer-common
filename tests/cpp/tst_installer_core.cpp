@@ -388,6 +388,63 @@ void testApprovalAndProgressAndFilterAndListSource() {
     CHECK(list_src.revision() == 1);
 }
 
+// A catalog entry names no variants: that a version has nothing for this system is known once the Package Manager has
+// refused it for that.
+void testNothingForThisSystem() {
+    const auto entry = [](const char* version, const char* object) {
+        CatalogEntryRecord e;
+        e.package = "notes";
+        e.version = version;
+        e.source.kind = "lgx";
+        e.source.storage = "local";
+        e.source.object = bytesOf(object);
+        return e;
+    };
+    using logos::sdk::Failure;
+    const Failure refused(logos::sdk::ErrorCode::Module, "incompatible-platform: no variant for this platform");
+    const Failure unreachable(logos::sdk::ErrorCode::Module, "source-unavailable");
+    const std::vector<CatalogEntryRecord> both = {entry("2.0.0", "b"), entry("1.0.0", "a")};
+    const auto shows = [](const CatalogClient& c, RowAction action, NotAvailableReason reason) {
+        const auto* row = c.findRow("notes");
+        return row && row->row_action == action && row->not_available_reason == reason;
+    };
+
+    CatalogClient c;
+    c.rebuildRows(both, {});
+    c.noteInspection("notes", "2.0.0", unreachable);
+    CHECK(shows(c, RowAction::Install, NotAvailableReason::Available));
+    c.noteInspection("notes", "2.0.0", refused);
+    CHECK(shows(c, RowAction::NotAvailable, NotAvailableReason::PlatformMismatch));
+    CHECK(!isUnavailableOnThisPlatform(*c.findRow("notes")));  // it stays in the list, where the person asked for it
+    c.noteInspection("notes", "2.0.0", unreachable);
+    CHECK(shows(c, RowAction::NotAvailable, NotAvailableReason::PlatformMismatch));
+
+    // The older version is another one, and the same version from the same source keeps the mark when the list is read.
+    selectVersion(*c.findMutableRow("notes"), 1);
+    CHECK(shows(c, RowAction::Install, NotAvailableReason::Available));
+    c.rebuildRows(both, {});
+    CHECK(shows(c, RowAction::NotAvailable, NotAvailableReason::PlatformMismatch));
+
+    // Installed in the older version: no update is offered that has nothing for this system.
+    InstalledPackageInput inst;
+    inst.name = "notes";
+    inst.version = "1.0.0";
+    c.rebuildRows(both, {inst});
+    CHECK(shows(c, RowAction::NoOp, NotAvailableReason::PlatformMismatch));
+
+    // A look that went well, another source, and a person who asks to look again each take it back.
+    c.noteInspection("notes", "2.0.0", std::nullopt);
+    c.rebuildRows(both, {});
+    CHECK(shows(c, RowAction::Install, NotAvailableReason::Available));
+    c.noteInspection("notes", "2.0.0", refused);
+    c.rebuildRows({entry("2.0.0", "c")}, {});
+    CHECK(shows(c, RowAction::Install, NotAvailableReason::Available));
+    c.noteInspection("notes", "2.0.0", refused);
+    c.forgetInspections();
+    c.rebuildRows({entry("2.0.0", "c")}, {});
+    CHECK(shows(c, RowAction::Install, NotAvailableReason::Available));
+}
+
 class FakePmClient final : public IPackageManagerClient {
 public:
     std::vector<CatalogEntryRecord> catalog;
@@ -1139,6 +1196,7 @@ int main(int argc, char** argv) {
     testSemverAndRowState();
     testBlake3Vectors();
     testAvailabilityAndRepositoryLabels();
+    testNothingForThisSystem();
     testTrustSlhDsaContinuityAndIcuSpoof();
     testPackageTrustAndConsentSeparation();
     testApprovalAndProgressAndFilterAndListSource();

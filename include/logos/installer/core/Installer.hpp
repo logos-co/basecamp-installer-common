@@ -20,6 +20,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -272,6 +273,14 @@ public:
     const PackageRowData* findRow(std::string_view name, std::string_view repository_url = {}) const;
     PackageRowData* findMutableRow(std::string_view name, std::string_view repository_url = {});
 
+    // What came of looking into a version. A catalog entry names no variants, so only the Package Manager's own refusal
+    // tells that a version has nothing for this system: its row then says NotAvailableReason::PlatformMismatch. A look
+    // that went well (no failure) takes that back; any other failure says nothing about it. `rebuildRows` keeps it as long as the
+    // catalog names the same source for the version; `forgetInspections` is for a person who asks to look again.
+    void noteInspection(std::string_view name, std::string_view version,
+                        const std::optional<logos::sdk::Failure>& refused);
+    void forgetInspections() { nothing_here_.clear(); }
+
     // Overlay `InstallProgress` state onto rows (stage, bytes, error, status).
     void applyProgress(const InstallProgress& progress);
 
@@ -282,6 +291,7 @@ private:
     std::vector<PackageRowData> rows_;
     std::map<std::string, InstalledPackageInput> installed_by_name_;
     std::vector<RepositoryInfo> repositories_;
+    std::set<std::vector<std::string>> nothing_here_;  // name, version, and the source: storage binding, object
     CatalogRead catalog_read_;
 };
 

@@ -319,8 +319,8 @@ PackageRowData buildPackageRow(const CatalogPackageInput& catalog,
     if (!row.available_versions.empty()) {
         const auto& newest = row.available_versions.front();
         row.has_update = hasUpdateAvailable(row.is_installed, row.installed_version, newest.version);
+        row.not_available_reason = avail.variant_reason;
         selectVersion(row, 0);
-        row.not_available_reason = notAvailableReason(avail, avail_inputs.front());
         if (row.not_available_reason != NotAvailableReason::Available && !row.is_installed) {
             row.row_action = RowAction::NotAvailable;
         }
@@ -402,7 +402,14 @@ void selectVersion(PackageRowData& row, std::uint32_t version_index) {
         row.download_source = downloadSourceOf("", picked.source_storage);
     }
 
-    const bool avail_now = row.variant_available && picked.source_available;
+    // Without a variant in what the catalog says, the reason is the package's and stays.
+    if (picked.nothing_here) {
+        row.not_available_reason = NotAvailableReason::PlatformMismatch;
+    } else if (row.variant_available) {
+        row.not_available_reason = picked.source_available ? NotAvailableReason::Available
+                                                             : sourceUnavailableReason(picked.required_source);
+    }
+    const bool avail_now = row.variant_available && row.not_available_reason == NotAvailableReason::Available;
     if (row.install_status != InstallStatus::Installing && row.install_status != InstallStatus::Failed) {
         row.install_status = installStatusOf(row.is_installed, row.installed_version,
                                              row.installed_digest, picked.version,

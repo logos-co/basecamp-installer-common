@@ -50,6 +50,10 @@ std::vector<std::uint8_t> bytesOr(const cbor::Value& map, std::string_view key) 
     return {};
 }
 
+std::vector<std::string> inspectionKey(std::string_view name, const PackageVersionInfo& v) {
+    return {std::string(name), v.version, v.source_storage, std::string(v.source_object.begin(), v.source_object.end())};
+}
+
 cbor::Value encodeSource(const PackageSourceSpec& src) {
     if (src.kind == "nix") {
         std::vector<cbor::Entry> entries = {
@@ -306,6 +310,23 @@ Result<void> CatalogClient::refresh(IPackageManagerClient& pm,
     return {};
 }
 
+void CatalogClient::noteInspection(std::string_view name, std::string_view version,
+                                   const std::optional<Failure>& refused) {
+    const bool nothing = refused && refused->code == ErrorCode::Module &&
+                         refused->message.value_or("").starts_with("incompatible-platform");
+    if (refused && !nothing) return;
+    for (auto& row : rows_) {
+        for (std::uint32_t i = 0; row.name == name && i < row.available_versions.size(); ++i) {
+            auto& v = row.available_versions[i];
+            if (v.version != version || v.nothing_here == nothing) continue;
+            v.nothing_here = nothing;
+            if (nothing) nothing_here_.insert(inspectionKey(name, v));
+            else nothing_here_.erase(inspectionKey(name, v));
+            if (row.selected_version_index == i) selectVersion(row, i);
+        }
+    }
+}
+
 void CatalogClient::rebuildRows(const std::vector<CatalogEntryRecord>& catalog_entries,
                                 const std::vector<InstalledPackageInput>& installed_packages,
                                 const std::optional<UiCatalogMetadata>& ui_meta) {
@@ -410,7 +431,13 @@ void CatalogClient::rebuildRows(const std::vector<CatalogEntryRecord>& catalog_e
 
     rows_.clear();
     std::set<std::string> seen_catalog_names;
+    std::set<std::vector<std::string>> nothing_here;
     for (auto& [_, cat] : grouped) {
+        for (auto& v : cat.versions) {
+            const auto key = inspectionKey(cat.name, v);
+            v.nothing_here = nothing_here_.contains(key);
+            if (v.nothing_here) nothing_here.insert(key);
+        }
         std::sort(cat.versions.begin(), cat.versions.end(),
                   [](const PackageVersionInfo& a, const PackageVersionInfo& b) {
                       return versionCompare(a.version, b.version) > 0;
@@ -428,6 +455,7 @@ void CatalogClient::rebuildRows(const std::vector<CatalogEntryRecord>& catalog_e
         }
         rows_.push_back(std::move(row));
     }
+    nothing_here_ = std::move(nothing_here);
 
     for (const auto& [name, inst] : installed_by_name_) {
         if (seen_catalog_names.contains(name)) continue;

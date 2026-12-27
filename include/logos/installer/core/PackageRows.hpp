@@ -101,6 +101,7 @@ struct PackageVersionInfo {
     std::vector<std::string> offered_variants;
     bool is_passive_qml_only = false;
     bool source_available = true;
+    bool nothing_here = false;  // the Package Manager looked into it: no variant is for this system
     std::string required_source;
     std::string signer_profile;
     std::vector<std::uint8_t> signer_kid;
