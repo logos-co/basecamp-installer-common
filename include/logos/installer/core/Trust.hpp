@@ -115,6 +115,12 @@ ContinuityCheck checkTrustContinuity(const TrustDocument& prev,
 // with trailing '…' (U+2026).
 std::string shown(std::string_view text);
 
+// ICU prefers a table in the folder that ICU_DATA names to the one that is linked in, and one without entries makes every two
+// names different. After this call it reads no files: the tables are those that are linked in. This holds for the whole process,
+// whose ICU may be the system's, as in Basecamp. A program calls it at its start: ICU asks for it before the first use, while no
+// other thread runs. The questions below call it too, for a program that did not.
+void takeLinkedTables();
+
 // ICU UTS #39 confusable & lookalike helpers. Both answer true when ICU's tables for it are missing.
 bool claimsLogos(std::string_view name);
 bool namesLookAlike(std::string_view a, std::string_view b);

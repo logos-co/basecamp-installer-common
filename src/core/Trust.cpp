@@ -15,6 +15,15 @@
 
 namespace logos::trust {
 
+void takeLinkedTables() {
+    static const bool taken = [] {
+        UErrorCode status = U_ZERO_ERROR;
+        udata_setFileAccess(UDATA_NO_FILES, &status);
+        return U_SUCCESS(status);
+    }();
+    static_cast<void>(taken);
+}
+
 namespace {
 
 namespace cbor = ::logos::sdk::cbor;
@@ -110,18 +119,6 @@ std::u16string cleanedUtf16(std::string_view text) {
         simplified.pop_back();
     }
     return simplified;
-}
-
-// ICU prefers a table in the folder that ICU_DATA names to the one that is linked in, and one without entries makes every two
-// names different. So it reads no files: the tables are those that are linked in. This holds for the whole process, whose ICU
-// may be the system's, as in Basecamp. Called before a table is opened.
-void takeLinkedTables() {
-    static const bool taken = [] {
-        UErrorCode status = U_ZERO_ERROR;
-        udata_setFileAccess(UDATA_NO_FILES, &status);
-        return U_SUCCESS(status);
-    }();
-    static_cast<void>(taken);
 }
 
 std::u16string normalizeNfkc(const std::u16string& text) {
