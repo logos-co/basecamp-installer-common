@@ -25,6 +25,7 @@
 #include "logos_package_manager_client.hpp"
 #include "intent_poll.hpp"
 
+#include <unicode/putil.h>
 #include <unicode/unorm2.h>
 #include <unicode/uspoof.h>
 #include <unicode/utf16.h>
@@ -1089,6 +1090,7 @@ void testQ5ViewAppDetectionAndMeta() {
 // A digest of what ICU's tables say about every code point: its compatibility form and its look-alike skeleton. The
 // builds of this library carry different selections of ICU's data; the flake compares their digests.
 std::string lookAlikeTables() {
+    static_cast<void>(logos::trust::namesLookAlike("a", "b"));   // the library opens the tables, so they are those that it uses
     UErrorCode status = U_ZERO_ERROR;
     const UNormalizer2* const nfkc = unorm2_getNFKCInstance(&status);
     USpoofChecker* const checker = uspoof_open(&status);
@@ -1123,6 +1125,16 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--look-alike-tables") {
         std::cout << lookAlikeTables() << "\n";
         return 0;
+    }
+    // The control for the runs with ICU_DATA: ICU itself takes the table without entries from the folder.
+    if (argc == 3 && std::string_view(argv[1]) == "--planted-table-counts") {
+        u_setDataDirectory(argv[2]);
+        UErrorCode status = U_ZERO_ERROR;
+        USpoofChecker* const checker = uspoof_open(&status);
+        const bool alike = uspoof_areConfusable(checker, u"Logos", -1, u"L\u043eg\u043es", -1, &status) != 0;
+        uspoof_close(checker);
+        std::cout << (U_SUCCESS(status) && !alike ? "PLANTED_TABLE_COUNTS" : "the planted table has no effect") << "\n";
+        return U_SUCCESS(status) && !alike ? 0 : 1;
     }
     testSemverAndRowState();
     testBlake3Vectors();

@@ -99,11 +99,26 @@
               "--disable-io"
               "--with-data-packaging=static"
             ];
-            CFLAGS = "-fPIC -O2 -fvisibility=hidden";
-            CXXFLAGS = "-fPIC -O2 -fvisibility=hidden" + lib.optionalString (!isDarwin) " -fno-gnu-unique";
+            # Without ICU_NO_USER_DATA_OVERRIDE a table in the folder that ICU_DATA names would come before these.
+            CFLAGS = "-fPIC -O2 -fvisibility=hidden -DICU_NO_USER_DATA_OVERRIDE";
+            CXXFLAGS = "-fPIC -O2 -fvisibility=hidden -DICU_NO_USER_DATA_OVERRIDE" + lib.optionalString (!isDarwin) " -fno-gnu-unique";
             dontDisableStatic = true;
             enableParallelBuilding = true;
+            postInstall = "install -Dm644 stubdata/libicudata.a $out/stand-in/libicudata.a";
           };
+
+          # For the tests: a table without entries for names, where ICU would look for it below the folder of ICU_DATA.
+          plantedTable = pkgs.runCommand "icu-planted-table" { } ''
+            mkdir -p $out/icudt${lib.versions.major pkgs.icu.version}l
+            printf '0061 ;\t0061 ;\tMA\n' > confusables.txt
+            ${lib.getDev pkgs.icu}/bin/gencfu -r confusables.txt -o $out/icudt${lib.versions.major pkgs.icu.version}l/confusables.cfu
+          '';
+          # What a folder that the environment names may not change.
+          checkPlantedTable = ''
+            ./tst_installer_core --planted-table-counts ${plantedTable}
+            ICU_DATA=${plantedTable} ./tst_installer_core
+            ICU_DATA=${plantedTable} ./tst_installer_core --look-alike-tables | diff ../look-alike-tables.txt -
+          '';
 
           # The same for x86_64 Windows with the compiler of `windowsPkgs`, for the library `windowsFor` makes. Its data is
           # the two tables that Trust.cpp opens, 0.1 MB instead of 32: each program and module there carries its own copy.
@@ -131,13 +146,14 @@
                 "--disable-tools"
                 "--with-cross-build=${pkgs.icu.buildRootOnly}"
               ];
-              CFLAGS = "-O2";
-              CXXFLAGS = "-O2";
+              CFLAGS = "-O2 -DICU_NO_USER_DATA_OVERRIDE";
+              CXXFLAGS = "-O2 -DICU_NO_USER_DATA_OVERRIDE";
               dontDisableStatic = true;
               enableParallelBuilding = true;
               preInstall = "mkdir -p $out/bin";   # its installer puts the data library there
               # The names it has on the other systems. ICU's libsicudt.a is a stand-in without the tables.
               postInstall = ''
+                install -Dm644 $out/lib/libsicudt.a $out/stand-in/libicudata.a
                 mv $out/lib/libsicuin.a $out/lib/libicui18n.a
                 mv $out/lib/libsicuuc.a $out/lib/libicuuc.a
                 mv -f $out/bin/sicudt.a $out/lib/libsicudt.a
@@ -180,6 +196,7 @@
               runHook preCheck
               ctest --output-on-failure
               ./tst_installer_core --look-alike-tables | tee ../look-alike-tables.txt
+              ${checkPlantedTable}
               # Verify ZERO Qt dynamic library linkage on tst_installer_core
               ${if isDarwin then ''
                 if otool -L ./tst_installer_core | grep -qiE 'Qt|qt6'; then
@@ -217,7 +234,8 @@
             checkPhase = ''
               runHook preCheck
               ctest --output-on-failure
-              ./tst_installer_core --look-alike-tables | diff ${core}/look-alike-tables.txt -
+              ./tst_installer_core --look-alike-tables | tee ../look-alike-tables.txt | diff ${core}/look-alike-tables.txt -
+              ${checkPlantedTable}
               ${if isDarwin then ''
                 if otool -L ./tst_installer_core | grep -qiE 'Qt|qt6|libicu'; then
                   echo "FAIL: coreStaticIcu linked Qt or dynamic ICU!" >&2
@@ -265,7 +283,8 @@
                   dontUseNinjaInstall = tests;
                   ${if tests then "installPhase" else null} = ''
                     mkdir -p $out
-                    cp tst_installer_core.exe tst_route_lease.exe ${core}/look-alike-tables.txt ${./tests/windows/run-tests.ps1} $out/
+                    cp -r ${plantedTable} $out/planted
+                    cp tst_installer_core.exe tst_no_tables.exe tst_route_lease.exe ${core}/look-alike-tables.txt ${./tests/windows/run-tests.ps1} $out/
                     mv $out/*-run-tests.ps1 $out/run-tests.ps1
                   '';
                   passthru.icuStaticPic = icu;

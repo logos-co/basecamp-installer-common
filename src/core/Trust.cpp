@@ -2,6 +2,7 @@
 #include <logos/installer/core/Blake3.hpp>
 
 #include <unicode/uchar.h>
+#include <unicode/udata.h>
 #include <unicode/unorm2.h>
 #include <unicode/uspoof.h>
 #include <unicode/ustring.h>
@@ -111,8 +112,21 @@ std::u16string cleanedUtf16(std::string_view text) {
     return simplified;
 }
 
+// ICU prefers a table in the folder that ICU_DATA names to the one that is linked in, and one without entries makes every two
+// names different. So it reads no files: the tables are those that are linked in. This holds for the whole process, whose ICU
+// may be the system's, as in Basecamp. Called before a table is opened.
+void takeLinkedTables() {
+    static const bool taken = [] {
+        UErrorCode status = U_ZERO_ERROR;
+        udata_setFileAccess(UDATA_NO_FILES, &status);
+        return U_SUCCESS(status);
+    }();
+    static_cast<void>(taken);
+}
+
 std::u16string normalizeNfkc(const std::u16string& text) {
     if (text.empty()) return {};
+    takeLinkedTables();
     UErrorCode status = U_ZERO_ERROR;
     const UNormalizer2* norm = unorm2_getNFKCInstance(&status);
     if (U_FAILURE(status) || !norm) return text;
@@ -147,6 +161,7 @@ std::u16string caseFold(const std::u16string& text) {
 
 const USpoofChecker* spoofChecker() {
     static const std::unique_ptr<USpoofChecker, decltype(&uspoof_close)> checker = [] {
+        takeLinkedTables();
         UErrorCode status = U_ZERO_ERROR;
         USpoofChecker* opened = uspoof_open(&status);
         if (U_FAILURE(status)) opened = nullptr;
@@ -159,6 +174,7 @@ const USpoofChecker* spoofChecker() {
 // compare as different, so the questions below then answer yes for every name.
 bool canCompareNames() {
     static const bool can = [] {
+        takeLinkedTables();
         UErrorCode status = U_ZERO_ERROR;
         return unorm2_getNFKCInstance(&status) != nullptr && U_SUCCESS(status) && spoofChecker() != nullptr;
     }();

@@ -182,6 +182,18 @@ if(BASECAMP_INSTALLER_BUILD_TESTS)
     endif()
     add_test(NAME installer_core COMMAND tst_installer_core)
 
+    if(BASECAMP_ICU_IS_STATIC)
+        # The library with ICU's stand-in for its data in the place of the tables.
+        add_executable(tst_no_tables tests/cpp/tst_no_tables.cpp)
+        add_dependencies(tst_no_tables basecamp_installer_core)
+        target_include_directories(tst_no_tables PRIVATE include)
+        target_include_directories(tst_no_tables SYSTEM PRIVATE ${_icu_include_dirs})
+        target_link_libraries(tst_no_tables PRIVATE
+            $<TARGET_FILE:basecamp_installer_core> LogosSdk::sdk LogosViewModule::view_cbor
+            "${_icu_i18n}" "${_icu_uc}" "${BASECAMP_ICU_STATIC_DIR}/stand-in/libicudata.a")
+        add_test(NAME tst_no_tables COMMAND tst_no_tables)
+    endif()
+
     # The route clients on the SDK's lease, against a Runtime Control whose routes end.
     add_executable(tst_route_lease tests/cpp/tst_route_lease.cpp)
     set_target_properties(tst_route_lease PROPERTIES
