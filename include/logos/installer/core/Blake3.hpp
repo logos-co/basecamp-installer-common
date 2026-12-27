@@ -17,7 +17,7 @@ using Digest32 = std::array<std::uint8_t, kBlake3Bytes>;
 Digest32 blake3_256(std::span<const std::uint8_t> data);
 Digest32 blake3_256(std::string_view text);
 
-// Streams a file in chunks and returns its BLAKE3-256 digest, or nullopt on I/O error.
+// Streams a file (`path` in UTF-8) in chunks and returns its BLAKE3-256 digest, or nullopt on I/O error.
 std::optional<Digest32> blake3_256_file(const std::string& path);
 
 std::string to_hex_lower(std::span<const std::uint8_t> bytes);

@@ -145,25 +145,40 @@ std::u16string caseFold(const std::u16string& text) {
     return U_SUCCESS(status) ? out : text;
 }
 
-std::u16string skeletonUtf16(const std::u16string& text) {
+const USpoofChecker* spoofChecker() {
     static const std::unique_ptr<USpoofChecker, decltype(&uspoof_close)> checker = [] {
         UErrorCode status = U_ZERO_ERROR;
         USpoofChecker* opened = uspoof_open(&status);
         if (U_FAILURE(status)) opened = nullptr;
         return std::unique_ptr<USpoofChecker, decltype(&uspoof_close)>(opened, &uspoof_close);
     }();
+    return checker.get();
+}
+
+// Whether ICU has the two tables that the comparison of names needs. Without them two names that look alike would
+// compare as different, so the questions below then answer yes for every name.
+bool canCompareNames() {
+    static const bool can = [] {
+        UErrorCode status = U_ZERO_ERROR;
+        return unorm2_getNFKCInstance(&status) != nullptr && U_SUCCESS(status) && spoofChecker() != nullptr;
+    }();
+    return can;
+}
+
+std::u16string skeletonUtf16(const std::u16string& text) {
+    const USpoofChecker* const checker = spoofChecker();
     if (!checker || text.empty()) return text;
 
     UErrorCode status = U_ZERO_ERROR;
     const int32_t needed = uspoof_getSkeleton(
-        checker.get(), 0,
+        checker, 0,
         reinterpret_cast<const UChar*>(text.data()), static_cast<int32_t>(text.size()),
         nullptr, 0, &status);
     if (status != U_BUFFER_OVERFLOW_ERROR && U_FAILURE(status)) return text;
     std::u16string out(static_cast<std::size_t>(needed), u'\0');
     status = U_ZERO_ERROR;
     uspoof_getSkeleton(
-        checker.get(), 0,
+        checker, 0,
         reinterpret_cast<const UChar*>(text.data()), static_cast<int32_t>(text.size()),
         reinterpret_cast<UChar*>(out.data()), needed, &status);
     return U_SUCCESS(status) ? out : text;
@@ -575,10 +590,12 @@ std::string shown(std::string_view text) {
 }
 
 bool namesLookAlike(std::string_view a, std::string_view b) {
+    if (!canCompareNames()) return true;
     return sameReadings(readingsOf(a), readingsOf(b));
 }
 
 bool claimsLogos(std::string_view name) {
+    if (!canCompareNames()) return true;
     static const Readings kLogos = readingsOf(logosName());
     const std::u16string text = normalizeNfkc(cleanedUtf16(name));
     std::vector<std::u16string> words;

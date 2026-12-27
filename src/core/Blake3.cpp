@@ -2,6 +2,7 @@
 
 #include "blake3.h"
 
+#include <filesystem>
 #include <fstream>
 
 namespace logos::installer::hash {
@@ -44,7 +45,17 @@ Digest32 blake3_256(std::string_view text) {
 }
 
 std::optional<Digest32> blake3_256_file(const std::string& path) {
-    std::ifstream ifs(path, std::ios::binary);
+    std::ifstream ifs;
+#if defined(_WIN32)
+    // A narrow name would be read in the process's code page; `path` is UTF-8.
+    try {
+        ifs.open(std::filesystem::path(std::u8string(path.begin(), path.end())), std::ios::binary);
+    } catch (const std::filesystem::filesystem_error&) {  // not UTF-8
+        return std::nullopt;
+    }
+#else
+    ifs.open(path, std::ios::binary);
+#endif
     if (!ifs) return std::nullopt;
     blake3_hasher hasher;
     blake3_hasher_init(&hasher);

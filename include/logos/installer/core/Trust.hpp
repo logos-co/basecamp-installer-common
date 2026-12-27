@@ -115,7 +115,7 @@ ContinuityCheck checkTrustContinuity(const TrustDocument& prev,
 // with trailing '…' (U+2026).
 std::string shown(std::string_view text);
 
-// ICU UTS #39 confusable & lookalike helpers.
+// ICU UTS #39 confusable & lookalike helpers. Both answer true when ICU's tables for it are missing.
 bool claimsLogos(std::string_view name);
 bool namesLookAlike(std::string_view a, std::string_view b);
 

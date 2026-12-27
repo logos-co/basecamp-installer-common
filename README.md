@@ -128,6 +128,15 @@ nix build .#checks.<system>.qml    # the JavaScript
 nix build .#checks.<system>.shared-words   # the checker
 ```
 
+### Windows
+
+The C++ library for x86_64 Windows is built on x86_64 Linux: `nix build .#core-static-icu-windows`. A repository that gives a
+compiler of its own takes `lib.x86_64-linux.windowsFor { windowsPkgs = …; }`. Its ICU has only the two tables that the
+look-alike check reads: 0.1 MB in place of 32 MB. Without them the check says that every two names look alike.
+
+The tests are in `nix build .#core-tests-windows`: copy the folder to a Windows machine and run `run-tests.ps1` there. It also
+compares what the check makes of every letter with the other systems.
+
 ## Logos's keys
 
 Basecamp and the apps trust Logos's packages by the keys in `logosKeys()`

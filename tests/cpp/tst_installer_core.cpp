@@ -25,7 +25,13 @@
 #include "logos_package_manager_client.hpp"
 #include "intent_poll.hpp"
 
+#include <unicode/unorm2.h>
+#include <unicode/uspoof.h>
+#include <unicode/utf16.h>
+
 #include <algorithm>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -1045,23 +1051,79 @@ void testQ5ViewAppDetectionAndMeta() {
     CHECK(merged_row.module_name == "storage_ui_backend");
     CHECK(merged_row.icon_url == "storage.png");
 
-#if !defined(_WIN32)
-    // Symlink negative control: `O_NOFOLLOW` must refuse symlinked `view.cbor`.
+    // Symlink negative control: a symlinked `view.cbor` must be refused.
     std::filesystem::create_directories(tmp / "link_case" / "storage_ui_view", ec);
     const auto sym_file = tmp / "link_case" / "storage_ui_view" / "view.cbor";
+#if defined(_WIN32)
+    // Needs the right to make links; <filesystem> of MinGW has none.
+    constexpr DWORD kUnprivileged = 0x2;  // SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE
+    const bool linked = ::CreateSymbolicLinkW(sym_file.c_str(), view_file.c_str(), kUnprivileged) != 0;
+#else
     std::filesystem::create_symlink(view_file, sym_file, ec);
-    if (!ec) {
+    const bool linked = !ec;
+#endif
+    if (linked) {
+        CHECK(std::ifstream(sym_file, std::ios::binary).good());
         rec.artifacts[0].local_path = sym_file.string();
         const auto sym_inst = records::fromInstalledRecord(rec);
         CHECK(!sym_inst.app_meta.has_value());
+    } else {
+        std::cout << "NOT TESTED: a symbolic link, which could not be made here\n";
     }
-#endif
+
+    // A path is UTF-8 on every system, whatever the person's folder is called.
+    const std::string other_script = "Jos\xC3\xA9 \xD0\x96\xD1\x83\xD0\xBA \xE5\x90\x8D";
+    const std::u8string named(other_script.begin(), other_script.end());
+    const auto named_dir = tmp / std::filesystem::path(named) / "storage_ui_view";
+    std::filesystem::create_directories(named_dir, ec);
+    std::filesystem::copy_file(view_file, named_dir / "view.cbor", ec);
+    CHECK(!ec);
+    const std::u8string named_file = (named_dir / "view.cbor").u8string();
+    rec.artifacts[0].local_path = std::string(named_file.begin(), named_file.end());
+    CHECK(records::fromInstalledRecord(rec).app_meta.has_value());
+    CHECK(hash::blake3_256_file(rec.artifacts[0].local_path) == hash::blake3_256(valid_view_cbor));
+    CHECK(!hash::blake3_256_file("no such file \xFF").has_value());
     std::filesystem::remove_all(tmp, ec);
+}
+
+// A digest of what ICU's tables say about every code point: its compatibility form and its look-alike skeleton. The
+// builds of this library carry different selections of ICU's data; the flake compares their digests.
+std::string lookAlikeTables() {
+    UErrorCode status = U_ZERO_ERROR;
+    const UNormalizer2* const nfkc = unorm2_getNFKCInstance(&status);
+    USpoofChecker* const checker = uspoof_open(&status);
+    if (U_FAILURE(status)) return u_errorName(status);
+    std::vector<std::uint8_t> said;
+    UChar out[64];
+    const auto add = [&](std::int32_t length) {
+        if (U_FAILURE(status) || length > 64) length = -1;
+        said.push_back(static_cast<std::uint8_t>(length));
+        for (std::int32_t i = 0; i < length; ++i) {
+            said.push_back(static_cast<std::uint8_t>(out[i] >> 8));
+            said.push_back(static_cast<std::uint8_t>(out[i] & 0xff));
+        }
+    };
+    for (UChar32 c = 0; c <= 0x10FFFF; ++c) {
+        if (U_IS_SURROGATE(c)) continue;
+        UChar in[2];
+        std::int32_t n = 0;
+        U16_APPEND_UNSAFE(in, n, c);
+        status = U_ZERO_ERROR;
+        add(unorm2_normalize(nfkc, in, n, out, 64, &status));
+        status = U_ZERO_ERROR;
+        add(uspoof_getSkeleton(checker, 0, in, n, out, 64, &status));
+    }
+    uspoof_close(checker);
+    return hash::to_hex_lower(hash::blake3_256(said));
 }
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--look-alike-tables") {
+        std::cout << lookAlikeTables() << "\n";
+        return 0;
+    }
     testSemverAndRowState();
     testBlake3Vectors();
     testAvailabilityAndRepositoryLabels();
