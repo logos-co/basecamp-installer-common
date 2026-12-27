@@ -171,7 +171,8 @@ const USpoofChecker* spoofChecker() {
 }
 
 // Whether ICU has the two tables that the comparison of names needs. Without them two names that look alike would
-// compare as different, so the questions below then answer yes for every name.
+// compare as different, so the questions below then answer yes for every name. The warning says "Logos" then, also for a package
+// that copied another publisher's name.
 bool canCompareNames() {
     static const bool can = [] {
         takeLinkedTables();

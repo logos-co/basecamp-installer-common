@@ -10,6 +10,7 @@ foreach ($each in @('tst_installer_core.exe', 'INSTALLER_CORE_TESTS_OK'), @('tst
     $code = $LASTEXITCODE
     $said.TrimEnd()
     Row ($code -eq 0 -and $said.Contains($each[1])) "$($each[0]) (exit code $code)"
+    if ($said.Contains('NOT TESTED')) { Row $false 'nothing is left out (a symbolic link needs the right to make one, or developer mode)' }
 }
 $here = & (Join-Path $PSScriptRoot 'tst_installer_core.exe') '--look-alike-tables'
 $there = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'look-alike-tables.txt') -TotalCount 1)
