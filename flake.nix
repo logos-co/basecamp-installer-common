@@ -8,13 +8,13 @@
     # the route lease (`RouteLease`; logos-sdk-common docs/ROUTE-LEASE.md), whose renewal keeps the
     # handle since master 87aeb0b.
     # logos-sdk-common is the one it pins.
-    logos-sdk-cpp.url = "github:logos-co/logos-sdk-cpp/8bae99a30154625f6146d8159cd5553176cf4ea1";
+    logos-sdk-cpp.url = "github:logos-co/logos-sdk-cpp/2d1eb1b5a0df1290ebb4b924bd6d7fa43adf5928";
     logos-sdk-common.follows = "logos-sdk-cpp/logos-sdk-common";
     nixpkgs.follows = "logos-sdk-cpp/nixpkgs";
     # The Package Manager's contract (spec App A) and its supporting manifest types, as core mirrors
     # them; only the mirror files are read. The apps pin the same core revision.
     logos-core-nim = {
-      url = "github:logos-co/logos-core-nim/e35ac5bf049ae93f2849d9071311e5ae782f1665";
+      url = "github:logos-co/logos-core-nim/4143bb915e04681dd69cf81dd92decb85e589928";
       flake = false;
     };
     logos-view-module = {
