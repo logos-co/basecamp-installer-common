@@ -8,13 +8,13 @@
     # the route lease (`RouteLease`; logos-sdk-common docs/ROUTE-LEASE.md), whose renewal keeps the
     # handle since master 87aeb0b.
     # logos-sdk-common is the one it pins.
-    logos-sdk-cpp.url = "github:logos-co/logos-sdk-cpp/2d1eb1b5a0df1290ebb4b924bd6d7fa43adf5928";
+    logos-sdk-cpp.url = "github:logos-co/logos-sdk-cpp/57a920ff827bf640c9af0016dd66e86470f574bc";
     logos-sdk-common.follows = "logos-sdk-cpp/logos-sdk-common";
     nixpkgs.follows = "logos-sdk-cpp/nixpkgs";
     # The Package Manager's contract (spec App A) and its supporting manifest types, as core mirrors
     # them; only the mirror files are read. The apps pin the same core revision.
     logos-core-nim = {
-      url = "github:logos-co/logos-core-nim/4143bb915e04681dd69cf81dd92decb85e589928";
+      url = "github:logos-co/logos-core-nim/2a7994a6f2f0731891ff75cbc48d6e01d647edf9";
       flake = false;
     };
     logos-view-module = {
@@ -24,7 +24,7 @@
     # intents_module's contract and configuration, from its own repository (dlipicar fork,
     # logos-core-nim branch).
     intents-module = {
-      url = "github:dlipicar/logos-intents-module/825db9e6285c1fe32d212884fbea582bec635194";
+      url = "github:dlipicar/logos-intents-module/7825e943d15223be34444b1e38b62b19cfde9abf";
       flake = false;
     };
   };
