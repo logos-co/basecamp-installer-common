@@ -163,12 +163,15 @@ public:
     // package is looked for in the row's repository, then anywhere, then
     // among what is installed. Each is {name, displayName, description,
     // version, installedVersion, size, rowAction (its own at that version),
-    // installing, installStage, queued, download{Received,Total,Transport,
-    // FellBack}, optional, found (false: no repository has it and it isn't
-    // installed), installedOnly (on disk, in no repository: an optional one
-    // is kept), and for a picker: repositoryUrl, versions (newest first),
-    // versionsServed (whether this host can fetch each) and
-    // selectedVersionIndex}.
+    // installing, and the release on its way then, whatever version is
+    // selected: installingVersion, installingHash (empty for a file, or until
+    // Basecamp has approved its plan) and installingSigner (who signed it as
+    // approved, empty if nobody); installStage, queued,
+    // download{Received,Total,Transport,FellBack}, optional, found (false:
+    // no repository has it and it isn't installed), installedOnly (on disk,
+    // in no repository: an optional one is kept), and for a picker:
+    // repositoryUrl, versions (newest first), versionsServed (whether this
+    // host can fetch each) and selectedVersionIndex}.
     QVariantList packagesBroughtBy(int row, const QVariantMap& optional = {},
                                    const QVariantMap& versions = {}) const;
 

@@ -284,7 +284,7 @@ void Installer::runCatalog(const JobPtr& job, const QVariantMap& approved)
         for (const QVariant& v : job->requested) {
             const QVariantMap row = v.toMap();
             planned.append({str(row, "name"), str(row, "version"), str(row, "rootHash"),
-                            self->sizeOf(row), str(row, "repositoryUrl")});
+                            self->sizeOf(row), str(row, "repositoryUrl"), str(row, "signer")});
         }
         self->m_progress->beginPlan(job->name, planned, job->repositoryUrl);
         self->download(job, 0);
