@@ -828,7 +828,10 @@ QVariantList PackageModel::packagesBroughtBy(int row, const QVariantMap& optiona
         const bool onDisk = isInstalledRow(r);
         InstallStatus status = installStatusOf(onDisk, str(r, "installedVersion"), str(r, "installedHash"),
                                                to, toHash);
-        if (tracked && m_progress->isInFlight(name)) status = InstallStatus::Installing;
+        const bool installing = tracked && m_progress->isInFlight(name);
+        // A file's contents may be a listed release's, its signer needn't be.
+        const bool fromFile = installing && m_progress->repositoryUrl(name).isEmpty();
+        if (installing) status = InstallStatus::Installing;
         else if (tracked && m_progress->stage(name) == InstallStage::Failed) status = InstallStatus::Failed;
         return QVariantMap{
             {QStringLiteral("name"), name},
@@ -844,7 +847,10 @@ QVariantList PackageModel::packagesBroughtBy(int row, const QVariantMap& optiona
             {QStringLiteral("rowAction"), toInt(resolveRowAction(
                 onDisk, v.isEmpty() ? installable(r) : fetchable(r, version), status,
                 str(r, "installedVersion"), str(r, "installedHash"), to, toHash))},
-            {QStringLiteral("installing"), tracked && m_progress->isInFlight(name)},
+            {QStringLiteral("installing"), installing},
+            {QStringLiteral("installingVersion"), installing ? m_progress->targetVersion(name) : QString()},
+            {QStringLiteral("installingHash"), installing && !fromFile ? m_progress->targetHash(name) : QString()},
+            {QStringLiteral("installingSigner"), installing ? m_progress->targetSigner(name) : QString()},
             {QStringLiteral("installStage"), toInt(tracked ? m_progress->stage(name) : InstallStage::None)},
             {QStringLiteral("queued"), tracked && m_progress->stage(name) == InstallStage::Queued},
             {QStringLiteral("downloadReceived"),

@@ -114,6 +114,18 @@ QString InstallProgress::targetHash(const QString& name) const
     return it == m_ops.cend() ? QString() : it->targetHash;
 }
 
+QString InstallProgress::targetSigner(const QString& name) const
+{
+    const auto it = m_ops.constFind(name);
+    return it == m_ops.cend() ? QString() : it->targetSigner;
+}
+
+QString InstallProgress::repositoryUrl(const QString& name) const
+{
+    const auto it = m_ops.constFind(name);
+    return it == m_ops.cend() ? QString() : it->repositoryUrl;
+}
+
 quint64 InstallProgress::downloadReceived(const QString& name) const
 {
     const auto it = m_ops.constFind(name);
@@ -232,6 +244,8 @@ void InstallProgress::beginOrTrack(const QString& name, const QString& targetVer
 {
     if (name.isEmpty()) return;
     dropSettled(name);
+    // What an earlier attempt left (it failed, or installed) is no part of it.
+    if (has(name) && !isInFlight(name) && !isRemoving(name)) clear(name);
     if (!m_ops.contains(name)) {
         begin(name, targetVersion, targetHash, startedByTopLevel, repositoryUrl);
         return;
@@ -279,6 +293,7 @@ void InstallProgress::beginPlan(const QString& topLevel, const QList<PlannedPack
             e.repositoryUrl     = p.repositoryUrl;
             e.targetVersion     = p.version;
             e.targetHash        = p.rootHash;
+            e.targetSigner      = p.signer;
             e.stage             = InstallStage::Queued;
             e.startedByTopLevel = topLevel;
             e.downloadTotal     = p.size;
@@ -289,6 +304,7 @@ void InstallProgress::beginPlan(const QString& topLevel, const QList<PlannedPack
             Entry& e = m_ops[p.name];
             e.topLevels.insert(topLevel);
             // An approved plan brings it now.
+            if (e.waiting) e.targetSigner = p.signer;
             e.waiting = false;
             if (e.downloadTotal == 0 && p.size > 0) e.downloadTotal = p.size;
         }

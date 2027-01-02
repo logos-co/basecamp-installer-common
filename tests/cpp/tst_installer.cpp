@@ -328,6 +328,27 @@ TEST(installs_exactly_what_basecamp_approved) {
     CHECK(!r.progress.has("dep"));
 }
 
+// Who signed it is judged against the signer approved, so an install under way
+// has to know it.
+TEST(a_download_knows_the_signer_basecamp_approved) {
+    Run r;
+    r.modules.serve("dep", "1.0.0", "d");
+    r.modules.serve("app", "2.0.0", "a", "did:jwk:pub");
+    r.modules.holdDownloads = true;
+    r.basecamp.decide = [](const QString&, const QVariantMap&) {
+        return approve(planOf({release("dep", "1.0.0", "d"), release("app", "2.0.0", "a", "did:jwk:pub")}));
+    };
+    r.installer.install("app", "2.0.0", kRepo);
+    r.progress.setDownloadProgress("app", 10, 100);
+
+    CHECK_EQ(r.progress.stage("app"), InstallStage::Downloading);
+    CHECK_EQ(r.progress.targetSigner("app"), QStringLiteral("did:jwk:pub"));
+    CHECK(r.progress.has("dep"));
+    CHECK_EQ(r.progress.targetSigner("dep"), QString());
+    r.modules.releaseDownloads();
+    CHECK(r.outcome() == Installer::Outcome::Done);
+}
+
 // The person's picks go to Basecamp with the request, to plan with; what it
 // approves is still all that installs.
 TEST(the_versions_and_optional_packages_picked_go_with_the_request) {

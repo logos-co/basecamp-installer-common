@@ -27,6 +27,7 @@ public:
         QString       repositoryUrl;
         QString       targetVersion;
         QString       targetHash;
+        QString       targetSigner;
         InstallStage  stage = InstallStage::None;
         QString       error;
         QString       startedByTopLevel;
@@ -59,6 +60,8 @@ public:
         QString rootHash;
         quint64 size = 0;
         QString repositoryUrl;
+        // The did of the key that signed it as approved; empty, unsigned.
+        QString signer;
     };
 
     explicit InstallProgress(QObject* parent = nullptr);
@@ -85,6 +88,10 @@ public:
     QString error(const QString& name) const;
     QString targetVersion(const QString& name) const;
     QString targetHash(const QString& name) const;
+    // Who signed it as its plan was approved (PlannedPackage::signer).
+    QString targetSigner(const QString& name) const;
+    // The repository it installs from; empty for a file.
+    QString repositoryUrl(const QString& name) const;
     quint64 downloadReceived(const QString& name) const;
     quint64 downloadTotal(const QString& name) const;
     QString downloadTransport(const QString& name) const;
